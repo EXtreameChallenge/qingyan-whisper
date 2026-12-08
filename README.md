@@ -25,11 +25,11 @@
 
 | 首页 · AI 简报总览 | 事项 · 待办列表 | 洞察 · 统计 |
 |:---:|:---:|:---:|
-| <img src="screenshots/01-首页-AI简报总览.jpeg" width="230" /> | <img src="screenshots/02-事项-待办列表.jpeg" width="230" /> | <img src="screenshots/03-洞察-统计页.jpeg" width="230" /> |
+| <img src="screenshots/01-home.jpeg" width="230" /> | <img src="screenshots/02-tasks.jpeg" width="230" /> | <img src="screenshots/03-insights.jpeg" width="230" /> |
 
 | AI 助理 · 对话 | 桌面服务卡片 |
 |:---:|:---:|
-| <img src="screenshots/04-AI助理-对话页.jpeg" width="230" /> | <img src="screenshots/05-桌面双卡片.jpeg" width="230" /> |
+| <img src="screenshots/04-assistant.jpeg" width="230" /> | <img src="screenshots/05-widgets.jpeg" width="230" /> |
 
 </div>
 
