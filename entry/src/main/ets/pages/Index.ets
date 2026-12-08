@@ -1,0 +1,2611 @@
+import { IntelligenceDao, ActivityStats } from '../database/IntelligenceDao';
+import { IntelligenceItem, IntelligenceCategory } from '../models/IntelligenceItem';
+import { DateUtils } from '../utils/DateUtils';
+import { SettingsService } from '../utils/SettingsService';
+import { ProfilePage } from './ProfilePage';
+import { InsightsPage } from './InsightsPage';
+import { ItemsPage } from './ItemsPage';
+import { subscribeDataChanged, unsubscribeDataChanged } from '../services/DataRefreshBus';
+import { ChatPage } from './ChatPage';
+import { TextModifier, uiMaterial } from '@kit.ArkUI';
+import { promptAction, router } from '@kit.ArkUI';
+import { vibrator, sensor } from '@kit.SensorServiceKit';
+import { pasteboard, emitter } from '@kit.BasicServicesKit';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
+import { picker, fileIo } from '@kit.CoreFileKit';
+import { NotificationListenerService } from '../services/NotificationListenerService';
+import { DataResetService } from '../services/DataResetService';
+import { DemoDataService } from '../services/DemoDataService';
+import { ErrorState } from '../components/ErrorState';
+import { Spacing, Radius, FontSize, Layout, Typography, MotionToken, ShadowToken, Weight, Themes, ThemePalette, ThemeTone } from '../constants/DesignTokens';
+import { AppText } from '../components/AppText';
+import { PosterHeader } from '../components/PosterHeader';
+import { ThemeService, COLOR_MODE_EVENT_ID, readIsDarkSync } from '../services/ThemeService';
+import { AIGreetingService, GreetingStats, AiTextResult } from '../services/AIGreetingService';
+import { AgentPreferenceService } from '../services/AgentPreferenceService';
+import { LiveViewService, LiveViewState } from '../services/LiveViewService';
+import { ContinuationStateService } from '../services/ContinuationStateService';
+import { AppLockService, APP_LOCK_EVENT_ID, LOCK_MODE_SYSTEM, LOCK_MODE_SIMULATED, LOCK_MODE_PASSWORD, AuthOutcome } from '../services/AppLockService';
+import { AppPasswordService } from '../services/AppPasswordService';
+import { ClipboardService, ClipProbeResult, CLIPBOARD_PROBE_EVENT_ID } from '../services/ClipboardService';
+import { WindowMetricsService, WindowMetrics } from '../services/WindowMetricsService';
+import { EmptyState } from '../components/EmptyState';
+import { WideNavigationRail } from '../components/WideNavigationRail';
+import { TodoDetail } from './TodoDetail';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+
+/**
+ * R22-FINAL 合规裁决：场景一（AI 提炼进度）实况窗推送开关，默认【关闭】。
+ * 背景：官方 LiveView 场景清单中无对应 EVENT，AGC 权益申请大概率被拒；
+ * 关闭后仅保留页内降级进度条（lvFallback 分支），业务链路零影响。
+ * 场景二（专注计时 TIMER）合规，不受此开关影响。
+ * 真机如需演示推送：改回 true 即可（LiveViewService 代码链路完整保留）。
+ */
+const LV_SCENE1_PUSH_ENABLED: boolean = false;
+
+@Entry
+@ComponentV2
+struct Index {
+  @Local currentTab: number = 0;
+  /** R28 首页双栏：左侧选中条目 id（0 = 未选中，右栏显示 EmptyState） */
+  @Local homeSelectedId: number = 0; // R23-IA 底部 Dock：首页/事项/洞察/AI助理/我的
+  /**
+   * R25：系统底部避让高度（vp）。
+   *
+   * 背景：`expandSafeArea([SYSTEM],[BOTTOM])` 把内容画到物理底边后，固定 24vp 的
+   * Dock 底距在带手势条/三键导航的设备上会被顶进系统区，视觉上就是「底部露馅 +
+   * 胶囊被小白条压住」。固定常量不可能覆盖所有设备，必须向窗口要真实避让区。
+   *
+   * @Provider 下发给子页（@Consumer('bottomInset')），测量完成后整棵子树一起刷新；
+   * 被路由打开的页面（详情/设置）走 WindowMetricsService 的静态值，同样已测量。
+   */
+  @Provider('bottomInset') bottomInset: number = 0;
+  /** R35：动态顶部安全区（状态栏/挖孔区实际高度），驱动右栏 spacer */
+  @Local topInset: number = 0;
+  /** R25：平板宽屏（>=840vp）——分栏布局开关，下发给「事项」页 */
+  @Local isWide: boolean = false;
+  /** R37：窗口尺寸变化监听的注销函数（aboutToAppear 注册 / aboutToDisappear 注销） */
+  private windowMetricsOff: (() => void) | undefined = undefined;
+  // R21-LIVEVIEW：实况窗降级态。真机能起实况窗时这三个值不参与渲染；
+  // 模拟器 / 无权益时退化为导入卡下方的一条页面内进度条。
+  @Local lvActive: boolean = false;
+  @Local lvFallback: boolean = false;
+  @Local lvProgress: number = 0;
+  @Local categoryTabIndex: number = 0; // 首页内部分类Tab：全部/@我/待办/重要
+  @Local mentionCount: number = 0;
+  @Local todoCount: number = 0;
+  @Local completedCount: number = 0;
+  @Local weekActivity: number[] = [0, 0, 0, 0, 0, 0, 0];
+  @Local importantCount: number = 0;
+  @Local todayItems: IntelligenceItem[] = [];
+  @Local filteredItems: IntelligenceItem[] = [];
+  @Local isLoading: boolean = false;
+  @Local loadError: boolean = false;
+  @Local showMorningBrief: boolean = false;
+  @Local lastBriefDate: string = '';
+  @Local injectText: string = '';
+  /** R36：首页「手动导入群消息」半模态面板开关（入口卡片点开） */
+  @Local showImportSheet: boolean = false;
+  @Local themeMode: string = 'system'; // C18：system / light / dark
+  @Local isClearing: boolean = false;
+  // R19 画报区：问候语/日期/摘要均在 aboutToAppear + onPageShow + 数据刷新后重算
+  @Local greeting: string = '你好';
+  @Local dateLabel: string = '';
+  // R19-2：主题（运行时）+ AI 文案 + 截止提示 + 标签切换动模糊
+  @Local palette: ThemePalette = Themes.HEARTHLY;
+  @Local tone: ThemeTone = Themes.HEARTHLY.light;
+  /** R29-BUGFIX：全局主题强调色——@StorageLink 驱动，切换主题即时刷新 */
+  @Local themeAccent: string = '#C4704B';
+  @Local themeAccentSoft: string = '#F5E6DC';
+  @Local isDark: boolean = false;
+  @Local aiText: string = '';
+  @Local aiSource: string = 'rule';
+  @Local dueHint: string = '';
+  @Local chipBlur: number = 0;
+  private themeService: ThemeService = ThemeService.getInstance();
+  private aiGreeting: AIGreetingService = new AIGreetingService();
+  private aiGenerating: boolean = false;
+  private aiLastSignature: string = '';
+  // R19-3：摇一摇 + 偏好
+  // R22-FINAL 死代码清理：agentTip / agentTipSource / agentOverdue 随
+  // buildAgentTipCard 链路一并删除（见 refreshData 注释）
+  @Local extractPref: string = '';
+  private agentPref: AgentPreferenceService = AgentPreferenceService.getInstance();
+  private lastShakeTime: number = 0;
+  // ===== R20 缺口三：剪贴板智能感知 =====
+  @Local clipVisible: boolean = false;
+  @Local clipText: string = '';
+  /** detected=自动读到了新文本；secure=系统未授权静默读取，改用官方粘贴安全控件 */
+  @Local clipMode: string = 'detected';
+  @Local clipStatus: string = '';
+  private clipboardService: ClipboardService = ClipboardService.getInstance();
+  /** 本次进程内「安全控件」提示只出现一次，避免每次切前台都打扰 */
+  private clipSecureShown: boolean = false;
+  // ===== R20 缺口二：应用锁拦截遮罩 =====
+  @Local lockVisible: boolean = false;
+  @Local lockMode: string = LOCK_MODE_SIMULATED;
+  @Local lockStatus: string = '';
+  @Local lockBusy: boolean = false;
+  private lockService: AppLockService = AppLockService.getInstance();
+  /** R25-D1：密码兜底——生物识别不可用/失败时的唯一活路（Asset 加密存储，Preferences 不存密码） */
+  private pwdService: AppPasswordService = AppPasswordService.getInstance();
+  @Local lockPwd: string = '';
+  @Local lockPwdError: string = '';
+  @Local hasAppPassword: boolean = false;
+  /** R26：密码防穷举——连续输错 5 次锁定 60 秒（UI 层节流，不进库不进网） */
+  @Local pwdFailCount: number = 0;
+  private pwdLockUntil: number = 0;
+  private lockSubscribed: boolean = false;
+  private clipSubscribed: boolean = false;
+  private colorSubscribed: boolean = false;
+  private lockEventCallback: (data: emitter.EventData) => void = (data: emitter.EventData): void => {
+    if (this.lockService.consumePending()) {
+      this.showLockOverlay();
+    }
+  };
+  /** 前台化事件：Ability 发出后读取一次剪贴板（页面 onPageShow 在切前台时不触发） */
+  private clipEventCallback: (data: emitter.EventData) => void = (data: emitter.EventData): void => {
+    this.probeClipboard(true);
+  };
+  /**
+   * R22-FINAL：明暗档变化事件（系统深浅色切换 / setColorMode 强制切换）。
+   * isDark/tone 是字符串色，不随 $r() 自动反转，必须重读后 applyTone，
+   * 否则 PosterHeader 渐变停留在旧档 → 深色下「浅底浅字」。
+   */
+  private colorEventCallback: (data: emitter.EventData) => void = (data: emitter.EventData): void => {
+    this.refreshColorMode();
+  };
+  /** 首页分类标签（R19：由 Tabs 改为标签行，避免 Tabs 内嵌 List 造成嵌套滚动） */
+  private categoryLabels: string[] = ['全部', '@我', '待办', '重要', '其他'];
+  private materialAvailable: boolean = false;
+  private notificationListener: NotificationListenerService = new NotificationListenerService();
+  private navStack: NavPathStack = new NavPathStack();
+  private intelligenceDao: IntelligenceDao = new IntelligenceDao();
+  private settingsService: SettingsService = SettingsService.getInstance();
+  private dataResetService: DataResetService = DataResetService.getInstance();
+
+  /** R23：跨页数据变更订阅——详情页加子待办后首页统计与简报要跟着变 */
+  private onDataChanged: (data: emitter.EventData) => void = (data: emitter.EventData): void => {
+    this.refreshData();
+  };
+
+  async aboutToAppear(): Promise<void> {
+    subscribeDataChanged(this.onDataChanged);
+    // R25：窗口几何优先测——Dock / 底部渐隐 / 所有 List 的底部避让都依赖它
+    await this.applyWindowMetrics();
+    // R37：运行中旋转 / 折叠展开 / 分屏拖动（拖过 840vp 阈值）走事件驱动，
+    // onForeground 兜底重测只覆盖「离开过前台」的场景，二者互补不冲突。
+    this.windowMetricsOff = WindowMetricsService.listen(this.getUIContext(), (m: WindowMetrics) => {
+      this.applyMetrics(m);
+    });
+    // 接续恢复：对端迁移过来的首页草稿
+    const restoredDraft = ContinuationStateService.getInstance().getDraftText();
+    if (restoredDraft.length > 0) {
+      this.injectText = restoredDraft;
+    }
+    this.detectMaterial();
+    // R19-2：主题预设 + 明暗档位（决定用哪套渐变/强调色）
+    const hostCtx = this.getUIContext().getHostContext();
+    if (hostCtx) {
+      await this.themeService.init(hostCtx);
+      this.palette = await this.themeService.getPalette();
+      this.isDark = readIsDarkSync(hostCtx);
+    }
+    this.applyTone();
+    if (hostCtx) {
+      await this.agentPref.init(hostCtx);
+      this.extractPref = await this.agentPref.getExtractPref();
+    }
+    // R39：首装自动注入一次演示数据。触发条件严格——「从未处理过演示数据」且两表皆空；
+    // 用户清除演示数据或清空本地数据后不会再自动出现（Preferences 里的 auto_seed_done 已置 1）。
+    if (hostCtx) {
+      await DemoDataService.getInstance().seedOnFirstLaunch(hostCtx);
+    }
+    this.startShakeDetect();
+    // R19：首帧先给出问候语与日期（此时统计尚未加载，摘要文案会在 refreshData 后重算）
+    this.refreshGreeting();
+    try {
+      this.themeMode = await this.settingsService.getThemeMode();
+    } catch (error) {
+      this.themeMode = 'system';
+    }
+    await this.refreshData();
+    await this.checkMorningBrief();
+    // R20：剪贴板服务与事件订阅（应用锁由 EntryAbility.onForeground 触发，页面只负责呈现遮罩）
+    if (hostCtx) {
+      await this.clipboardService.init(hostCtx);
+      await this.lockService.init(hostCtx);
+    }
+    this.subscribeLockEvent();
+    // 冷启动时 Ability 的前台回调可能早于本页挂载，这里补消费一次 pending 标记
+    this.checkAppLock();
+  }
+
+  /** R25：测量窗口几何（底部安全区 / 宽度），结果驱动 Dock 与列表避让 */
+  private async applyWindowMetrics(): Promise<void> {
+    try {
+      const m: WindowMetrics = await WindowMetricsService.measure(this.getUIContext());
+      this.applyMetrics(m);
+    } catch (error) {
+      console.error('applyWindowMetrics failed: ' + String(error));
+    }
+  }
+
+  /** R37：把一次测量结果落到响应式字段；首测与窗口尺寸事件共用同一入口 */
+  private applyMetrics(m: WindowMetrics): void {
+    this.bottomInset = Math.round(m.avoidBottomVp);
+    this.topInset = Math.round(m.avoidTopVp);
+    this.isWide = m.wide;
+  }
+
+  /** Dock 底部内边距：安全区 + 12vp 呼吸位，且不小于设计基线 */
+  private dockBottom(): number {
+    return Math.max(Layout.TAB_BAR_BOTTOM_MARGIN, this.bottomInset + 12);
+  }
+
+  /** 底部渐隐遮罩高度：盖住 Dock 底距 + 胶囊 + 过渡段 */
+  private fadeHeight(): number {
+    return this.dockBottom() + Layout.TAB_BAR_HEIGHT + 44;
+  }
+
+  /** 所有主 List 的底部避让：基线 120vp + 系统避让高度 */
+  private listClearance(): number {
+    return Layout.LIST_BOTTOM_CLEARANCE + this.bottomInset;
+  }
+
+  /** 订阅应用锁事件：切回前台时 EntryAbility 发出，页面即时弹遮罩 */
+  private subscribeLockEvent(): void {
+    if (this.lockSubscribed) {
+      return;
+    }
+    try {
+      emitter.on({ eventId: APP_LOCK_EVENT_ID }, this.lockEventCallback);
+      this.lockSubscribed = true;
+    } catch (error) {
+      console.error('subscribe lock event failed: ' + String(error));
+    }
+    if (!this.clipSubscribed) {
+      try {
+        emitter.on({ eventId: CLIPBOARD_PROBE_EVENT_ID }, this.clipEventCallback);
+        this.clipSubscribed = true;
+      } catch (error) {
+        console.error('subscribe clipboard event failed: ' + String(error));
+      }
+    }
+    // R22-FINAL：明暗档变化订阅（系统深浅色切换 / setColorMode 后刷新 tone）
+    if (!this.colorSubscribed) {
+      try {
+        emitter.on({ eventId: COLOR_MODE_EVENT_ID }, this.colorEventCallback);
+        this.colorSubscribed = true;
+      } catch (error) {
+        console.error('subscribe color mode event failed: ' + String(error));
+      }
+    }
+  }
+
+  /** 消费一次应用锁 pending 标记（无标记则零副作用） */
+  private checkAppLock(): void {
+    if (this.lockVisible) {
+      return;
+    }
+    if (this.lockService.consumePending()) {
+      this.showLockOverlay();
+    }
+  }
+
+  /**
+   * R25-D1：显示应用锁遮罩（三分流，杜绝死锁）。
+   *
+   * 旧实现的死路：system 模式下只有「重新验证」（设备没录生物特征 → 必然再失败）
+   * 和「取消（保持锁定）」（只改一行文案，遮罩不消失、App 不退出）——两条都出不去。
+   *
+   * 现在：
+   *   有生物识别        → SYSTEM（系统弹窗，失败可切密码）
+   *   无生物识别但有密码 → PASSWORD（直接输密码）
+   *   都没有            → SIMULATED（显式标注打桩，仅 proving 时序，不冒充真识别）
+   * 三种模式**一律**保留「退出应用」，保证任何情况下都有逃生路。
+   */
+  private async showLockOverlay(): Promise<void> {
+    if (this.lockVisible) {
+      return;
+    }
+    const available: boolean = this.lockService.isBiometricAvailable();
+    this.hasAppPassword = await this.pwdService.hasPassword();
+    this.lockPwd = '';
+    this.lockPwdError = '';
+    this.lockVisible = true;
+    if (available) {
+      this.lockMode = LOCK_MODE_SYSTEM;
+      this.lockStatus = '正在请求系统指纹/面容验证…';
+      this.runSystemAuth();
+      return;
+    }
+    if (this.hasAppPassword) {
+      this.lockMode = LOCK_MODE_PASSWORD;
+      this.lockStatus = '当前设备无生物识别，请输入应用锁密码';
+      return;
+    }
+    this.lockMode = LOCK_MODE_SIMULATED;
+    this.lockStatus = '当前设备无生物识别硬件，使用模拟验证（打桩）';
+  }
+
+  /** system 模式验证失败后的备用路径：切到密码输入 */
+  private async usePasswordUnlock(): Promise<void> {
+    this.hasAppPassword = await this.pwdService.hasPassword();
+    this.lockPwd = '';
+    this.lockPwdError = '';
+    this.lockBusy = false;
+    this.lockMode = LOCK_MODE_PASSWORD;
+    this.lockStatus = this.hasAppPassword
+      ? '请输入应用锁密码'
+      : '尚未设置应用锁密码，请先退出应用，到「我的 → 应用锁密码」设置';
+  }
+
+  /** 密码解锁：Asset 里的 salt+SHA256 比对，成功才放行。R26 加防穷举节流 */
+  private async submitPassword(): Promise<void> {
+    if (this.lockBusy) {
+      return;
+    }
+    // 节流窗口内：直接拒绝，不发起任何比对（避免"锁定"仍能测时序）
+    const nowMs: number = Date.now();
+    if (nowMs < this.pwdLockUntil) {
+      const remainSec: number = Math.ceil((this.pwdLockUntil - nowMs) / 1000);
+      this.lockPwdError = '尝试次数过多，请 ' + remainSec.toString() + ' 秒后再试';
+      return;
+    }
+    if (!this.pwdService.isValidFormat(this.lockPwd)) {
+      this.lockPwdError = '密码为 4–6 位数字';
+      return;
+    }
+    this.lockBusy = true;
+    const ok: boolean = await this.pwdService.verifyPassword(this.lockPwd);
+    this.lockBusy = false;
+    if (ok) {
+      this.pwdFailCount = 0;
+      this.pwdLockUntil = 0;
+      this.lockService.markUnlocked();
+      this.lockVisible = false;
+      this.lockStatus = '';
+      this.lockPwd = '';
+      this.lockPwdError = '';
+      promptAction.showToast({ message: '密码验证通过，已解锁' });
+      return;
+    }
+    this.pwdFailCount = this.pwdFailCount + 1;
+    if (this.pwdFailCount >= 5) {
+      this.pwdFailCount = 0;
+      this.pwdLockUntil = nowMs + 60 * 1000;
+      this.lockPwd = '';
+      this.lockPwdError = '连续 5 次错误，已锁定 60 秒';
+      hilog.warn(0x0008, 'AppLock', 'password throttle engaged: lock 60s after 5 failures');
+      return;
+    }
+    this.lockPwdError = '密码不正确（' + this.pwdFailCount.toString() + '/5），请重试';
+  }
+
+  private runSystemAuth(): void {
+    if (this.lockBusy) {
+      return;
+    }
+    this.lockBusy = true;
+    this.lockService.authenticate((outcome: AuthOutcome): void => {
+      this.lockBusy = false;
+      if (outcome.ok) {
+        this.lockVisible = false;
+        this.lockStatus = '';
+      } else {
+        this.lockStatus = outcome.message + '，可改用应用锁密码或退出应用';
+      }
+    });
+  }
+
+  /** 模拟验证通过（仅无生物识别且未设密码的设备使用） */
+  private simulatedPass(): void {
+    this.lockService.markUnlocked();
+    this.lockVisible = false;
+    this.lockStatus = '';
+    promptAction.showToast({ message: '模拟验证通过，已解锁' });
+  }
+
+  /**
+   * 真逃生路：退出应用（以前叫「取消（保持锁定）」，点了没有任何效果，是死锁的根因）。
+   * 先取消系统认证，再 terminateSelf；即便 terminateSelf 失败，遮罩也已不再是唯一出口。
+   */
+  private exitApp(): void {
+    this.lockService.cancelAuth();
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    if (ctx) {
+      ctx.terminateSelf();
+    }
+  }
+
+  /**
+   * R20-CLIPBOARD-SENSE-001：读取剪贴板并决定是否弹提示卡。
+   *
+   * 系统约束（均已实证）：
+   * 1. `getData()` 自 API 12 起要求 `ohos.permission.READ_PASTEBOARD`（system_basic + user_grant），
+   *    普通三方应用无法申请 → 静默读取拿不到正文（`probe raw length=-1`，且不抛错）。
+   * 2. `hasData()` 无需权限且可信（客户机 clearData 后 true→false 双向验证）。
+   * 3. 模拟器与宿主之间是**拉取式**剪贴板桥接：未授权粘贴前客户机剪贴板确实为空，
+   *    因此宿主复制的文字在 `hasData()` 上表现为 false（真机不存在这一层，复制即落地）。
+   *
+   * 由此产生三种证据强度，措辞必须与证据一致，绝不超证据宣称：
+   *   - detected：真读到了新文本 → 「检测到剪贴板新内容」+ 一键提炼；
+   *   - ready   ：hasData=true 但读不到正文 → 「检测到剪贴板内容」+ 安全控件粘贴；
+   *   - hint    ：hasData=false（可能是真机空剪贴板，也可能是桥接未拉取）→ 只说
+   *               「复制了消息？」，不谎称"检测到"。
+   */
+  private async probeClipboard(fromForeground: boolean = false): Promise<void> {
+    // 上锁期间不叠加剪贴板卡，避免两层遮罩互相干扰
+    if (this.lockVisible) {
+      return;
+    }
+    try {
+      const result: ClipProbeResult = await this.clipboardService.probe();
+      if (result.found) {
+        this.clipMode = 'detected';
+        this.clipText = result.text;
+        this.clipStatus = '';
+        this.clipVisible = true;
+        return;
+      }
+      if (!fromForeground) {
+        return;
+      }
+      // 已确认「没有新内容」（太短 / 与上次相同）：一律不打扰
+      if (result.reason === 'too-short' || result.reason === 'duplicate') {
+        return;
+      }
+      if (this.clipSecureShown) {
+        return;
+      }
+      // 用户刚点过「忽略」→ 静默期内不再打扰
+      const snoozedLeft: number = await this.clipboardService.snoozedLeft();
+      if (snoozedLeft > 0) {
+        console.info('clipboard probe: snoozed, left(ms)=' + snoozedLeft);
+        return;
+      }
+      const has: boolean = await this.clipboardService.hasContent();
+      this.clipSecureShown = true;
+      this.clipMode = has ? 'ready' : 'hint';
+      this.clipText = '';
+      this.clipStatus = '';
+      this.clipVisible = true;
+    } catch (error) {
+      console.error('clipboard probe failed: ' + String(error));
+    }
+  }
+
+  /** 安全控件授权成功后：立刻读取一次并走同一条提炼链路 */
+  private async readAfterPasteAuth(): Promise<void> {
+    this.clipVisible = false;
+    const result: ClipProbeResult = await this.clipboardService.probe();
+    if (!result.found) {
+      promptAction.showToast({ message: '剪贴板没有可提炼的长文本' });
+      return;
+    }
+    this.injectText = result.text;
+    ContinuationStateService.getInstance().setDraftText(result.text);
+    await this.injectTestMessage();
+  }
+
+  /** 点击「提炼」：自动回填输入框并直接触发 AI 提炼链路 */
+  private async consumeClipboard(): Promise<void> {
+    const text: string = this.clipText;
+    this.clipVisible = false;
+    if (text.length === 0) {
+      return;
+    }
+    this.injectText = text;
+    ContinuationStateService.getInstance().setDraftText(text);
+    await this.injectTestMessage();
+  }
+
+  /** 点击「忽略」：记录指纹，同一段文本不再打扰 */
+  private async dismissClipboard(): Promise<void> {
+    const text: string = this.clipText;
+    this.clipVisible = false;
+    if (text.length > 0) {
+      await this.clipboardService.dismiss(text);
+    }
+  }
+
+  /**
+   * 材质三层防线（API 26 版实现已移除，见下）：
+   * 1) API 版本闸门：API 26 以下不引用材质构造，直接走主题化实色兜底；
+   * 2) 配置意图层：getMaterialInfo() 仅读取应用配置（是否禁用材质），不证明设备可渲染材质；
+   * 3) 运行时层：try 构造 ImmersiveMaterial 对象，构造抛错则兜底 undefined。
+   * 任一层失败都收敛到 materialAvailable=false，由实色背景双保险兜底。
+   *
+   * ⚠️ ENV-FIX-20261117：本机工具链为 HarmonyOS 6.0.2 / API 22，`uiMaterial`(@kit.ArkUI)、
+   * `deviceInfo.apiAvailable`、`NavigationAttribute.systemMaterial` 三个符号在 API 22 SDK 中
+   * 均不存在，编译期无法通过（ArkTS 是静态链接，不能靠运行时 if 绕过）。故此处收敛为恒 false，
+   * 标题栏走 color_titlebar_glass 半透明兜底（与原先"材质不可用"分支完全一致，非新增降级）。
+   * 恢复条件：换回 API 26 SDK 后，把本函数还原为 getMaterialInfo()/ImmersiveMaterial 三段探测，
+   * 并恢复 `.systemMaterial(...)` 属性与字段声明。原文备份：
+   * `.agent-collaboration/backups/env-fix-20261117/Index.ets.bak`（L353-399 与 L955）。
+   */
+  private detectMaterial(): void {
+    this.materialAvailable = false;
+  }
+
+  /** 从系统设置 / 后台返回时重检权限，并刷新列表 */
+  aboutToDisappear(): void {
+    unsubscribeDataChanged(this.onDataChanged);
+    // R37：注销窗口尺寸监听，避免页面销毁后回调空壳
+    if (this.windowMetricsOff !== undefined) {
+      this.windowMetricsOff();
+      this.windowMetricsOff = undefined;
+    }
+  }
+
+  onPageShow(): void {
+    // R19：回到首页刷新数据；问候语与 AI 文案在 refreshData 完成后一并重算
+    this.refreshData();
+    // R20：切回前台的瞬间做两件事——应用锁拦截判定、剪贴板新消息探测
+    this.checkAppLock();
+    this.probeClipboard();
+    // R22-FINAL：兜底重读明暗档（onConfigurationUpdate/前台广播的补充路径）
+    this.refreshColorMode();
+    // R25：兜底重测窗口几何（横竖屏切换 / 折叠屏展开 / 分屏调整后安全区会变）
+    this.applyWindowMetrics();
+  }
+
+  async checkMorningBrief(): Promise<void> {
+    const today = new Date().toDateString();
+    this.lastBriefDate = await this.settingsService.getBriefDismissedDate();
+    const hasData = this.mentionCount + this.todoCount + this.importantCount > 0;
+    // 当天关闭过就不再弹出，状态持久化在 preferences
+    this.showMorningBrief = hasData && this.lastBriefDate !== today;
+  }
+
+  async closeMorningBrief(): Promise<void> {
+    this.showMorningBrief = false;
+    const today = new Date().toDateString();
+    this.lastBriefDate = today;
+    await this.settingsService.setBriefDismissedDate(today);
+  }
+
+  async refreshData(): Promise<void> {
+    this.isLoading = true;
+    this.loadError = false;
+    try {
+      const stats = await this.intelligenceDao.getStats();
+      this.mentionCount = stats.mentionCount;
+      this.todoCount = stats.todoCount;
+      this.importantCount = stats.importantCount;
+      this.todayItems = await this.intelligenceDao.getTodaySummary();
+      // BENTO：完成数与周活跃度由 SQL 聚合得出（不再全表拉取到 UI 层计算）
+      const activity: ActivityStats = await this.intelligenceDao.getActivityStats(
+        Date.now(), 24 * 60 * 60 * 1000
+      );
+      this.completedCount = activity.completedCount;
+      this.weekActivity = activity.weekActivity;
+      this.filterByTab();
+    } catch (error) {
+      // ENG-005-R2：区分「无数据」与「查询失败」，避免把故障显示成「暂无情报」
+      this.loadError = true;
+      promptAction.showToast({ message: '数据加载失败，请重试' });
+      console.error('Refresh failed: ' + String(error));
+    }
+    this.isLoading = false;
+    // R19：计数变化后重算画报区文案（"今天有 N 项待办"必须与真实数据一致）；
+    // AI 文案只在数据就绪后生成一次，避免用零统计发请求、也避免重复调用。
+    this.refreshGreeting();
+    this.generateAiText();
+    // R22-FINAL 死代码清理：buildAgentTipCard 已在 R21-DEDUP 摘除出渲染树，
+    // 其配套 generateAgentTip 链路（每次刷新白白发一次 LLM 请求）一并删除。
+  }
+
+  /** 摇一摇：清空输入框并刷新数据（带 3 秒冷却，避免连触发） */
+  private startShakeDetect(): void {
+    try {
+      // 注意参数顺序：on(type, callback, options)，options 在最后
+      sensor.on(sensor.SensorId.ACCELEROMETER,
+        (data: sensor.AccelerometerResponse) => {
+          const mag: number = Math.sqrt(data.x * data.x + data.y * data.y + data.z * data.z);
+          const nowTs: number = Date.now();
+          if (mag > 22 && nowTs - this.lastShakeTime > 3000) {
+            this.lastShakeTime = nowTs;
+            this.injectText = '';
+            promptAction.showToast({ message: '已刷新数据' });
+            this.refreshData();
+          }
+        },
+        { interval: 200000 });
+    } catch (error) {
+      console.error('shake sensor unavailable: ' + String(error));
+    }
+  }
+
+  /**
+   * R19 画报区文案重算：按当前时刻给出问候语，并按真实统计生成一句话摘要。
+   * 纯展示计算，不读写任何持久化状态；在 aboutToAppear / onPageShow / 数据刷新后各调用一次。
+   */
+  private refreshGreeting(): void {
+    const now = new Date();
+    const hour = now.getHours();
+    let greet = '夜深了';
+    if (hour >= 5 && hour < 11) {
+      greet = '早上好';
+    } else if (hour >= 11 && hour < 14) {
+      greet = '中午好';
+    } else if (hour >= 14 && hour < 18) {
+      greet = '下午好';
+    } else if (hour >= 18 && hour < 23) {
+      greet = '晚上好';
+    }
+    this.greeting = greet;
+    this.dateLabel = `${now.getMonth() + 1}月${now.getDate()}日`;
+    this.dueHint = this.computeDueHint();
+
+    // 先给一句本地兜底文案（无网络/无密钥时这就是最终结果），再异步尝试 AI 升级。
+    // 口径诚实：todoCount 来自 getStats()，是「全部未处理」而非「今日待办」。
+    const todo = this.todoCount;
+    const today = this.todayItems.length;
+    if (todo > 0) {
+      this.aiText = `全部还有 ${todo} 项待办未处理，今天新增 ${today} 条情报。`;
+    } else if (today > 0) {
+      this.aiText = `今天新增 ${today} 条情报，暂时没有未处理的待办。`;
+    } else {
+      this.aiText = '今天还没有新情报，粘一条群消息试试。';
+    }
+    this.aiSource = 'rule';
+    // 注意：这里不再触发 AI 请求。AI 文案必须在数据加载完成后生成一次
+    // （曾经在 aboutToAppear 阶段用"零统计"发请求，导致文案与真实数字自相矛盾）。
+  }
+
+  /** 主题切换后同步 tone（浅色/深色两档） */
+  private applyTone(): void {
+    this.tone = Themes.tone(this.palette, this.isDark);
+    this.themeAccent = this.tone.accent;
+    this.themeAccentSoft = this.tone.accentSoft;
+    // R30：全局主题色强收口——写入 AppStorage，任何组件无需 @Param 传参即可读到。
+    // 这是治本之策：深层组件漏传 @Param 时，fallback 到 AppStorage 而非静态绿色。
+    AppStorage.setOrCreate('themeAccent', this.tone.accent);
+    AppStorage.setOrCreate('themeAccentSoft', this.tone.accentSoft);
+    AppStorage.setOrCreate('isDarkMode', this.isDark);
+  }
+
+  /**
+   * R22-FINAL：重读当前明暗档并刷新 tone。
+   * 系统深浅色切换（或 setTheme 强制切换）后必须调用，否则 $r() 文字已反转
+   * 而 PosterHeader 渐变仍是旧档 → 深色下「浅底浅字」。
+   */
+  private refreshColorMode(): void {
+    const hostCtx = this.getUIContext().getHostContext();
+    if (!hostCtx) {
+      return;
+    }
+    this.isDark = readIsDarkSync(hostCtx);
+    this.applyTone();
+  }
+
+  /**
+   * R21-COLOR-FIX：从持久化重新读一次主题并刷新 tone。
+   *
+   * 为什么需要：主题在「我的」页切换后，只写了 Preferences + 更新了 ProfilePage 自己的
+   * tone；Index 的 this.palette 是启动时读的快照，不会自己变 ——
+   * 于是出现「设置里选了深海蓝，Dock 还是绿的」这种配色割裂。
+   * 这里在每次切 Tab 时重读一次，保证用户切完主题回到首页，Dock / 胶囊 / 主按钮同步变色。
+   */
+  async reloadTheme(): Promise<void> {
+    const palette: ThemePalette = await this.themeService.getPalette();
+    if (palette.id !== this.palette.id) {
+      this.palette = palette;
+      this.applyTone();
+    }
+  }
+
+  async setThemePreset(id: string): Promise<void> {
+    this.palette = Themes.byId(id);
+    this.applyTone();
+    await this.themeService.setPresetId(id);
+  }
+
+  /** 今日待办里最早的截止时间，格式「11月20日 17:00」；无有效截止返回空串 */
+  private computeDueHint(): string {
+    let earliest: number = 0;
+    let raw: string = '';
+    for (let i = 0; i < this.todayItems.length; i++) {
+      const item: IntelligenceItem = this.todayItems[i];
+      if (item.category !== IntelligenceCategory.TODO || item.isCompleted) {
+        continue;
+      }
+      const due: string = item.dueTime ?? '';
+      if (due.length === 0) {
+        continue;
+      }
+      const ts: number = new Date(due.replace(/-/g, '/')).getTime();
+      if (isNaN(ts)) {
+        continue;
+      }
+      if (earliest === 0 || ts < earliest) {
+        earliest = ts;
+        const d: Date = new Date(ts);
+        const hh: string = d.getHours() < 10 ? ('0' + d.getHours()) : d.getHours().toString();
+        const mm: string = d.getMinutes() < 10 ? ('0' + d.getMinutes()) : d.getMinutes().toString();
+        raw = `${d.getMonth() + 1}月${d.getDate()}日 ${hh}:${mm}`;
+      }
+    }
+    return raw;
+  }
+
+  /** AI 问候：有密钥走大模型，没有/失败则保留本地规则文案，source 如实标注 */
+  async generateAiText(): Promise<void> {
+    // 防重复：aboutToAppear 与 onPageShow 会各触发一次 refreshData，
+    // 统计未变化时不重复发请求（实测可省掉一次真实网络调用）。
+    const signature: string = `${this.todoCount}|${this.mentionCount}|${this.importantCount}|${this.todayItems.length}|${this.greeting}`;
+    if (this.aiGenerating || signature === this.aiLastSignature) {
+      return;
+    }
+    this.aiGenerating = true;
+    this.aiLastSignature = signature;
+    const stats: GreetingStats = {
+      greetingWord: this.greeting,
+      todoCount: this.todoCount,
+      mentionCount: this.mentionCount,
+      importantCount: this.importantCount,
+      todayCount: this.todayItems.length,
+      completedToday: this.countCompletedToday(),
+      dueHint: this.dueHint
+    };
+    try {
+      const result: AiTextResult = await this.aiGreeting.generateGreeting(stats);
+      this.aiText = result.text;
+      this.aiSource = result.source;
+    } finally {
+      this.aiGenerating = false;
+    }
+  }
+
+  private countCompletedToday(): number {
+    let done: number = 0;
+    for (let i = 0; i < this.todayItems.length; i++) {
+      if (this.todayItems[i].isCompleted) {
+        done = done + 1;
+      }
+    }
+    return done;
+  }
+
+  filterByTab(): void {
+    if (this.categoryTabIndex === 0) {
+      this.filteredItems = this.todayItems;
+    } else if (this.categoryTabIndex === 1) {
+      this.filteredItems = this.todayItems.filter((item: IntelligenceItem): boolean =>
+        item.category === IntelligenceCategory.MENTION_ME
+      );
+    } else if (this.categoryTabIndex === 2) {
+      this.filteredItems = this.todayItems.filter((item: IntelligenceItem): boolean =>
+        item.category === IntelligenceCategory.TODO
+      );
+    } else if (this.categoryTabIndex === 3) {
+      this.filteredItems = this.todayItems.filter((item: IntelligenceItem): boolean =>
+        item.category === IntelligenceCategory.IMPORTANT
+      );
+    } else {
+      this.filteredItems = this.todayItems.filter((item: IntelligenceItem): boolean =>
+        item.category === IntelligenceCategory.OTHER
+      );
+    }
+  }
+
+  async exportCSV(): Promise<void> {
+    try {
+      const items = await this.intelligenceDao.getAll();
+      if (items.length === 0) {
+        promptAction.showToast({ message: '暂无数据可导出' });
+        return;
+      }
+
+      // BOM 保证 Excel 打开中文不乱码
+      let csv = '\uFEFF时间,分类,应用,发送人,内容,是否完成\n';
+      for (const item of items) {
+        const time = DateUtils.formatTime(item.timestamp);
+        const category = item.category === IntelligenceCategory.MENTION_ME ? '@我' :
+                        item.category === IntelligenceCategory.TODO ? '待办' :
+                        item.category === IntelligenceCategory.IMPORTANT ? '重要' : '其他';
+        const completed = item.isCompleted ? '是' : '否';
+        const content = item.summary.replace(/,/g, '，').replace(/\n/g, ' ');
+        csv += `${time},${category},${item.appName},${item.sender},${content},${completed}\n`;
+      }
+
+      // 通过系统文件选择器真实落盘到用户 Download 目录
+      const options = new picker.DocumentSaveOptions();
+      options.newFileNames = [`轻言情报_${Date.now()}.csv`];
+      const context = getContext(this) as common.UIAbilityContext;
+      const documentPicker = new picker.DocumentViewPicker(context);
+      const uris: string[] = await documentPicker.save(options);
+      if (uris.length === 0) {
+        promptAction.showToast({ message: '已取消导出' });
+        return;
+      }
+      const file = await fileIo.open(uris[0],
+        fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      await fileIo.write(file.fd, csv);
+      await fileIo.close(file.fd);
+
+      promptAction.showToast({ message: `已导出 ${items.length} 条情报到文件` });
+    } catch (error) {
+      promptAction.showToast({ message: '导出失败' });
+      console.error('Export CSV failed: ' + String(error));
+    }
+  }
+
+  /** 清空入口：先弹二次确认；用户取消时不删除任何数据 */
+  private showClearConfirm(): void {
+    if (this.isClearing) {
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: '清空所有数据',
+      message: '将删除所有本地情报和通知数据，此操作不可恢复。',
+      primaryButton: {
+        value: '取消',
+        action: () => {
+          // 取消：不执行任何删除操作
+        }
+      },
+      secondaryButton: {
+        value: '确定删除',
+        fontColor: $r('app.color.color_danger'),
+        action: () => {
+          this.doClearAll();
+        }
+      }
+    });
+  }
+
+  /** 确认后执行：同一事务清空两表；页面层锁 + 服务层锁双重防连击 */
+  private async doClearAll(): Promise<void> {
+    if (this.isClearing) {
+      return;
+    }
+    this.isClearing = true;
+    try {
+      promptAction.showToast({ message: '正在清空...' });
+      await this.dataResetService.clearAllLocalData();
+      await this.refreshData();
+      promptAction.showToast({ message: '已清空所有数据' });
+    } catch (error) {
+      promptAction.showToast({ message: '清空失败，数据未被完整清除' });
+      console.error('Clear data failed:', error);
+    } finally {
+      this.isClearing = false;
+    }
+  }
+
+  async markItemCompleted(id: number): Promise<void> {
+    try {
+      await this.intelligenceDao.markAsCompleted(id);
+      await this.refreshData();
+      // 触觉反馈
+      try {
+        await this.vibrateFeedback();
+      } catch (e) {
+        // 忽略振动错误
+      }
+    } catch (error) {
+      console.error('Mark completed failed:', error);
+      promptAction.showToast({
+        message: '操作失败，请重试',
+        duration: 2000
+      });
+    }
+  }
+
+  async vibrateFeedback(): Promise<void> {
+    try {
+      await vibrator.startVibration({
+        type: 'time',
+        duration: 30
+      }, {
+        id: 0,
+        usage: 'physicalFeedback'
+      });
+    } catch (e) {
+      console.error('Vibrate failed:', e);
+    }
+  }
+
+  /**
+   * C18（R17-B）：切换主题并立即全应用生效。
+   * mode: 'system' | 'light' | 'dark'，持久化到 Preferences，重启后保持。
+   */
+  async setTheme(mode: string): Promise<void> {
+    try {
+      await this.settingsService.setThemeMode(mode);
+      this.themeMode = mode;
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const appContext = ctx.getApplicationContext();
+      if (mode === 'light') {
+        appContext.setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT);
+      } else if (mode === 'dark') {
+        appContext.setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
+      } else {
+        appContext.setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
+      }
+      // R22-FINAL：强制切换后立即同步 isDark/tone（onConfigurationUpdate 广播是异步的）
+      this.refreshColorMode();
+    } catch (error) {
+      console.error('Set theme failed: ' + String(error));
+      promptAction.showToast({ message: '主题切换失败' });
+    }
+  }
+
+  /** 手动注入：与自动通知共用同一条去重 -> 入库 -> 提炼链路 */
+  async injectTestMessage(): Promise<void> {
+    const text = this.injectText.trim();
+    if (text.length === 0) {
+      promptAction.showToast({ message: '请先粘贴一条群消息' });
+      return;
+    }
+    // R21-LIVEVIEW：提炼开始 → 尝试起实况窗。
+    // 起不来（模拟器 / 无权益 / 服务未开启）就静默降级为页面内进度条，
+    // 业务链路不受任何影响——这是本轮"不可崩溃、优雅降级"的核心。
+    // R22-FINAL 合规裁决：LV_SCENE1_PUSH_ENABLED 默认 false——场景一无官方
+    // EVENT 对应、AGC 权益大概率被拒，直接走页内降级进度条，不再推送实况窗。
+    if (this.lvActive) {
+      return;
+    }
+    const lv = LiveViewService.getInstance();
+    this.lvActive = true;
+    this.lvProgress = 0;
+    if (LV_SCENE1_PUSH_ENABLED) {
+      const started: LiveViewState = await lv.startAiExtract();
+      this.lvFallback = started.mode === 'fallback';
+    } else {
+      this.lvFallback = true;
+    }
+    const ticker: number = setInterval(() => {
+      if (this.lvProgress < 92) {
+        this.lvProgress = this.lvProgress + 8;
+        if (!this.lvFallback) {
+          lv.updateAiExtract(this.lvProgress);
+        }
+      }
+    }, 100);
+
+    try {
+      await this.notificationListener.ingestManual(text, '手动输入', 'manual');
+      this.injectText = '';
+      await this.refreshData();
+      this.lvProgress = 100;
+      // R23-PART3：离线时服务层会静默降级到规则引擎，原来仍弹「已导入并提炼」，
+      // 用户不知道这条结果是规则产物。这里按最新一条的 process_source 如实提示。
+      const degraded: boolean = await this.isLastExtractionRuleBased();
+      if (degraded) {
+        promptAction.showToast({ message: '网络不可用，已用本地规则提炼（无 AI 摘要）' });
+      } else {
+        promptAction.showToast({ message: '已导入并提炼，可在下方列表查看' });
+      }
+    } catch (error) {
+      // R23-PART3：原提示一律「请检查数据库」，网络类错误会误导排查方向
+      const detail: string = String(error).toLowerCase();
+      const isNet: boolean = detail.indexOf('timeout') >= 0 || detail.indexOf('network') >= 0 ||
+        detail.indexOf('connect') >= 0 || detail.indexOf('2300') >= 0;
+      promptAction.showToast({
+        message: isNet ? '网络断开，请检查网络后重试' : '导入失败，请检查数据库'
+      });
+      // ENG-005：保留底层真实错误原因，避免 JSON.stringify(Error) 输出 {}
+      console.error('Inject failed: ' + String(error));
+    } finally {
+      clearInterval(ticker);
+      if (LV_SCENE1_PUSH_ENABLED) {
+        await lv.stopAiExtract();
+      }
+      this.lvActive = false;
+      this.lvFallback = false;
+      this.lvProgress = 0;
+    }
+  }
+
+  /** R23-PART3：最新一条情报是否为规则引擎产物（用于离线降级提示） */
+  private async isLastExtractionRuleBased(): Promise<boolean> {
+    try {
+      const newest: IntelligenceItem | null = await this.intelligenceDao.getNewest();
+      return newest !== null && newest.processSource === 'rule';
+    } catch (error) {
+      return false;
+    }
+  }
+
+  shareItem(item: IntelligenceItem): void {
+    try {
+      const time = DateUtils.formatTime(item.timestamp);
+      const category = item.category === IntelligenceCategory.MENTION_ME ? '@我' :
+                      item.category === IntelligenceCategory.TODO ? '待办' :
+                      item.category === IntelligenceCategory.IMPORTANT ? '重要' : '其他';
+      
+      const shareText = `📋 轻言\n` +
+                        `━━━━━━━━━━━━━\n` +
+                        `分类：${category}\n` +
+                        `来源：${item.appName}${item.sender ? ' - ' + item.sender : ''}\n` +
+                        `时间：${time}\n` +
+                        `内容：${item.summary}\n` +
+                        `━━━━━━━━━━━━━\n` +
+                        `我用轻言管理群消息，不再错过重要信息！`;
+
+      // 复制到剪贴板
+      const pasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, shareText);
+      const systemPasteboard = pasteboard.getSystemPasteboard();
+      systemPasteboard.setData(pasteData);
+
+      promptAction.showToast({
+        message: '已复制到剪贴板',
+        duration: 2000
+      });
+    } catch (error) {
+      console.error('Share failed:', error);
+      promptAction.showToast({
+        message: '分享失败',
+        duration: 2000
+      });
+    }
+  }
+
+  build() {
+    // R17C：应用外壳改为 Navigation + Tabs。
+    // 材质生效范围（鸿蒙 7 官方约束）：只有这里的 Navigation 标题栏
+    // 与 barPosition = End 的底部悬浮 TabBar 属于白名单；普通卡片不在其内。
+    // R17C-FINAL：外层 Stack 承载固定尺寸噪点纹理与滚动浮现的顶部阴影。
+    Stack({ alignContent: Alignment.TopStart }) {
+      Navigation(this.navStack) {
+      // R21-DOCK-V3：彻底弃用系统 Tabs。
+      // 实测 `barHeight(0)` 并不能阻止系统 TabBar 继续绘制 tab 项——
+      // 屏幕最底部会出现 5 个被裁切的白色圆角块（截图 Z14 已证实）。
+      // 改为按 currentTab 直接切换页面内容，底部导航完全由 buildDockBar() 自绘。
+      if (this.isWide) {
+        // R37：宽屏使用左侧主导航，释放底部空间并缩短跨页移动距离。
+        Row({ space: 0 }) {
+          WideNavigationRail({
+            currentTab: this.currentTab,
+            accent: this.tone.accent,
+            onSelect: (index: number) => {
+              this.currentTab = index;
+              this.reloadTheme();
+            }
+          })
+          this.splitHairline()
+          Stack() {
+            this.buildActivePage()
+          }
+          .layoutWeight(1)
+          .height('100%')
+          // R18 底部沉浸：视口延伸到系统手势条区域。
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+        }
+        .width('100%')
+        .height('100%')
+      } else {
+        // R39-DOCK-OFFICIAL：底部导航从「自绘 Dock」换成官方悬浮页签。
+        //
+        // 关键原因（R21 自绘方案拿不到沉浸光感的原因）：
+        // ArkUI 的 systemMaterial 只在白名单区域内生效——Navigation 标题栏，
+        // 或横向 Tabs 中 barPosition = BarPosition.End 的底部 TabBar。
+        // R21 那套 Row + backgroundBlurStyle 画在 Stack 里，属于普通区域，
+        // 只能自己调毛玻璃参数，永远贴不出官方那层折射/流光/弹性反馈。
+        // 所以这里必须把内容装回真正的 Tabs，让系统来画这块背板。
+        Tabs({ barPosition: BarPosition.End, index: this.currentTab }) {
+          TabContent() {
+            this.buildHomePage()
+          }
+          .tabBar(this.dockTabItem('首页', $r('sys.symbol.house'), $r('sys.symbol.house_fill'), 0))
+
+          TabContent() {
+            this.buildItemsTab()
+          }
+          .tabBar(this.dockTabItem('事项', $r('sys.symbol.checkmark_clipboard'), $r('sys.symbol.checkmark_clipboard_fill'), 1))
+
+          TabContent() {
+            this.buildInsightsTab()
+          }
+          .tabBar(this.dockTabItem('洞察', $r('sys.symbol.square_grid_2x2'), $r('sys.symbol.square_fill_grid_2x2'), 2))
+
+          TabContent() {
+            this.buildChatTab()
+          }
+          .tabBar(this.dockTabItem('AI 助理', $r('sys.symbol.message'), $r('sys.symbol.message_fill'), 3))
+
+          TabContent() {
+            this.buildProfileTab()
+          }
+          .tabBar(this.dockTabItem('我的', $r('sys.symbol.person'), $r('sys.symbol.person_fill'), 4))
+        }
+        // 悬浮样式的三个前置条件，缺一不生效：barOverlap / vertical / barPosition
+        .barOverlap(true)
+        .vertical(false)
+        .barPosition(BarPosition.End)
+        .barMode(BarMode.Fixed)
+        // 关掉左右滑动切页：本 App 一直是点按切页，横滑会和列表横滑手势打架
+        .scrollable(false)
+        .animationDuration(0)
+        .barFloatingStyle({
+          // 底距沿用 R25 的实测避让值（安全区 + 12vp），不再写死 24
+          barBottomMargin: this.dockBottom(),
+          // 宽屏/折叠屏展开时，胶囊跟随握持手靠左或靠右
+          adaptToHandedness: true,
+          // 悬浮样式默认会在胶囊上方叠一条 #CCF1F3F5 的纵向渐隐蒙层。
+          // R29 已经因为同样的色差删过自绘渐隐遮罩，这里直接置透明，避免色带回归。
+          maskColor: Color.Transparent,
+          // 背板材质：官方沉浸光感。THIN = 通透玻璃，能看见底下内容透上来。
+          systemMaterial: new uiMaterial.ImmersiveMaterial({
+            style: uiMaterial.ImmersiveStyle.THIN,
+            applyShadow: true,
+            interactive: true,
+            lightEffect: { color: Color.White }
+          })
+        })
+        .onChange((index: number) => {
+          if (this.currentTab !== index) {
+            this.currentTab = index;
+            // R21-COLOR-FIX：切页时重读主题，保证「我的」里改完配色后 Dock 同步变
+            this.reloadTheme();
+          }
+        })
+        .width('100%')
+        .height('100%')
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+      }
+    }
+    // R38：隐藏主壳标题栏。用户反馈五个 Tab 顶部"页面名+副标题"一行观感差；
+    // 页面定位改由导航轨/Dock 选中态承担。路由推送的子页面有自己的标题栏，不受影响。
+    // navStack 全仓无 pushPath（详情全部走路由），隐藏标题栏无返回键副作用。
+    .hideTitleBar(true)
+    .hideBackButton(true)
+    .hideToolBar(true)
+    .mode(NavigationMode.Stack)
+    .backgroundColor($r('app.color.color_bg_page'))
+    .width('100%')
+    .height('100%')
+    // R21-TOPBAR：只让内容向下延伸到手势条，不再向上伸到状态栏。
+    // 原来 TOP 也展开，列表上滑时画报卡的「晚上好 · 11月16日」「AI 简报」会钻到
+    // 状态栏的时间/电量下面，看起来像被切掉一半。
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+
+      // 微纹理：128x128 固定尺寸平铺，禁止拉伸；透明度 0.04 消除塑料感
+      Image($r('app.media.grain'))
+        .width('100%')
+        .height('100%')
+        .objectRepeat(ImageRepeat.XY)
+        .opacity(0.04)
+        .hitTestBehavior(HitTestMode.Transparent)
+
+      // R20 缺口三：剪贴板浮动提示卡（悬浮于底部胶囊之上，不遮挡输入区）
+      // R20-CLIPBOARD-SENSE-001：仅在首页展示——卡片动作是「回填到首页输入框并提炼」，
+      // 出现在待办/历史/我的页会指错目标（实测在待办页弹出会造成误操作预期）。
+      if (this.clipVisible && this.currentTab === 0) {
+        this.buildClipboardTip()
+      }
+
+      // R29-BUGFIX：移除底部渐隐遮罩。
+      // 原因：遮罩终点色固定为 color_bg_page(#F4F7F4)，而洞察/我的/历史等页
+      // 根容器用 color_surface_glass(#F2FFFFFF)，两者色差在底部形成贯穿全宽的
+      // 浅色色带（用户截图 Bug）。内容避让已由各页 contentEndOffset 保证，
+      // Dock 自带玻璃底，无需额外渐变收边。
+
+      // R39-DOCK-OFFICIAL：这里原先压着一层自绘 Dock（Column + buildDockBar）。
+      // 现在底部导航由 Tabs 的悬浮 TabBar 自己画，这层覆盖物必须整体删除——
+      // 留着会变成「系统胶囊 + 自绘胶囊」两层叠在一起，而且自绘层还会抢点击。
+
+      // R20 缺口二：应用锁遮罩（最顶层，拦截一切交互）
+      if (this.lockVisible) {
+        this.buildLockOverlay()
+      }
+
+      // R18-BOUNDARY-FIX-001：删除原「滚动浮现的顶部分层阴影」。
+      // 该层是压在标题栏之上的一道 80vp 渐隐遮罩，滚动时会在状态栏下方形成一条
+      // 可见的水平明暗边界，正是用户指出的"截断线/遮罩感"来源之一。
+      // 标题栏自身已由 color_titlebar_glass + backgroundBlurStyle 提供层次，无需额外遮罩。
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  /**
+   * R20-CLIPBOARD-SENSE-001：剪贴板浮动提示卡（玻璃拟态）。
+   * 悬浮在底部 Dock 胶囊之上（20vp 间距），切前台时上滑 28vp + 淡入；
+   * 视觉与首页卡片同源：半透明玻璃底 + 1px 高光描边 + 顶部折射亮带 + 大圆角轻阴影。
+   */
+  @Builder
+  buildClipboardTip() {
+    // R21-STEP1 视觉修正：旧卡片是两行布局（~110vp 高）+ 距底 100vp，
+    // 视觉上悬在下半屏中部、压住下面的内容卡，既不像 toast 也不像弹窗。
+    // 现在改为**贴 Dock 的单行吐司**：距 Dock 上沿 12vp、与 Dock 同为 24vp 侧边距、
+    // 高度由内容决定（约 56~60vp），三态只换措辞与右侧动作，不换版式。
+    Column() {
+      Row({ space: 10 }) {
+        // R37：Emoji 图标收口为系统符号（D-005），主题色随深色资源对自动反转
+        SymbolGlyph($r('sys.symbol.doc_plaintext'))
+          .fontSize(16)
+          .fontColor([$r('app.color.color_text_secondary')])
+          .width(32)
+          .height(32)
+          .borderRadius(10)
+          // R21-DARKMODE：isDark 双值写死色改资源对
+          .backgroundColor($r('app.color.color_icon_chip_bg'))
+
+        Column({ space: 2 }) {
+          Text(this.clipMode === 'detected' ? '检测到剪贴板新内容'
+            : (this.clipMode === 'ready' ? '检测到剪贴板内容' : '复制了消息？'))
+            .fontFamily(Typography.SANS_FAMILY)
+            .fontSize(13.5)
+            .fontWeight(Weight.TITLE)
+            .fontColor($r('app.color.color_text_primary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+
+          Text(this.clipStatus.length > 0
+            ? this.clipStatus
+            : (this.clipMode === 'detected'
+              ? (this.clipText.length > 24 ? (this.clipText.substring(0, 24) + '…') : this.clipText)
+              : '点「粘贴」，AI 立刻提炼成待办'))
+            .fontFamily(Typography.SANS_FAMILY)
+            .fontSize(11.5)
+            .fontColor($r('app.color.color_text_tertiary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Text('忽略')
+          .fontFamily(Typography.SANS_FAMILY)
+          .fontSize(12)
+          .fontColor($r('app.color.color_text_tertiary'))
+          .padding({ left: 6, right: 6, top: 6, bottom: 6 })
+          .onClick(() => {
+            this.dismissClipboard();
+          })
+
+        if (this.clipMode === 'detected') {
+          Text('提炼')
+            .fontFamily(Typography.SANS_FAMILY)
+            .fontSize(13)
+            .fontWeight(Weight.TITLE)
+            // R21-DARKMODE：反色按钮的字/底改走资源对（深色下浅底深字，保证对比）
+            .fontColor($r('app.color.color_btn_invert_text'))
+            .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+            .backgroundColor($r('app.color.color_btn_invert_bg'))
+            .borderRadius(Radius.CAPSULE)
+            .onClick(() => {
+              this.consumeClipboard();
+            })
+        } else {
+          // 官方粘贴安全控件：点按后系统授予一次性读取权限（无需声明 READ_PASTEBOARD）
+          PasteButton({
+            icon: PasteIconStyle.LINES,
+            text: PasteDescription.PASTE,
+            buttonType: ButtonType.Capsule
+          })
+            .fontSize(13)
+            .height(32)
+            .padding({ left: 14, right: 14 })
+            .onClick((event: ClickEvent, result: PasteButtonOnClickResult) => {
+              if (result === PasteButtonOnClickResult.SUCCESS) {
+                this.clipStatus = '';
+                this.readAfterPasteAuth();
+              } else {
+                this.clipStatus = '未获得剪贴板授权';
+              }
+            })
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+      .backgroundColor($r('app.color.color_surface_glass'))
+      .backgroundBlurStyle(BlurStyle.Thin, { policy: BlurStyleActivePolicy.ALWAYS_ACTIVE })
+      .border({ width: 1, color: $r('app.color.color_border_glass') })
+      .borderRadius(22)
+      .shadow(ShadowToken.raised.far)
+      .transition(TransitionEffect.OPACITY
+        .combine(TransitionEffect.translate({ y: 24 }))
+        .animation({ duration: 240, curve: Curve.Friction }))
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.End)
+    // 贴 Dock：Dock 底距 + 胶囊高 + 12（呼吸位）
+    .padding({ left: Layout.TAB_BAR_SIDE_MARGIN, right: Layout.TAB_BAR_SIDE_MARGIN,
+      bottom: this.dockBottom() + Layout.TAB_BAR_HEIGHT + 12 })
+    .hitTestBehavior(HitTestMode.Transparent)
+  }
+
+  /**
+   * R20 缺口二：应用锁遮罩。
+   * system 模式：拉起 UserAuthenticationKit 系统弹窗，取消/失败则停留本遮罩；
+   * simulated 模式：无生物识别硬件的设备（本机模拟器）上的显式桩，文案里标明「模拟」，不冒充真实识别。
+   */
+  @Builder
+  buildLockOverlay() {
+    Column({ space: 14 }) {
+      Text('应用锁')
+        .fontFamily(Typography.FAMILY)
+        .fontSize(24)
+        .fontWeight(Weight.TITLE)
+        // R21-DARKMODE：锁屏遮罩为 scrim 模式（两模式下同值），按红线资源化
+        .fontColor($r('app.color.color_on_scrim'))
+      Text(this.lockMode === LOCK_MODE_PASSWORD
+        ? '请输入应用锁密码'
+        : (this.lockMode === LOCK_MODE_SYSTEM
+          ? '请验证指纹或面容以继续'
+          : '模拟验证（当前设备无生物识别硬件）'))
+        .fontFamily(Typography.SANS_FAMILY)
+        .fontSize(14)
+        .fontColor($r('app.color.color_on_scrim_dim'))
+        .textAlign(TextAlign.Center)
+      if (this.lockStatus.length > 0) {
+        Text(this.lockStatus)
+          .fontFamily(Typography.SANS_FAMILY)
+          .fontSize(12)
+          .fontColor($r('app.color.color_on_scrim_dimmer'))
+          .textAlign(TextAlign.Center)
+          .width('86%')
+      }
+
+      if (this.lockMode === LOCK_MODE_PASSWORD) {
+        TextInput({ text: this.lockPwd, placeholder: '4–6 位数字密码' })
+          .type(InputType.Password)
+          .maxLength(6)
+          .width('70%')
+          .height(46)
+          .fontSize(16)
+          .textAlign(TextAlign.Center)
+          .borderRadius(Radius.BUTTON)
+          .backgroundColor($r('app.color.color_on_scrim_btn_ghost_bg'))
+          .fontColor($r('app.color.color_on_scrim'))
+          .caretColor(Color.White)
+          .margin({ top: 8 })
+          .onChange((value: string) => {
+            this.lockPwd = value;
+            this.lockPwdError = '';
+          })
+          .onSubmit(() => {
+            this.submitPassword();
+          })
+        if (this.lockPwdError.length > 0) {
+          Text(this.lockPwdError)
+            .fontFamily(Typography.SANS_FAMILY)
+            .fontSize(12)
+            .fontColor($r('app.color.color_on_scrim_dimmer'))
+            .textAlign(TextAlign.Center)
+            .width('86%')
+        }
+        Button(this.lockBusy ? '验证中…' : '解锁')
+          .fontSize(15)
+          .fontColor($r('app.color.color_on_scrim_btn_text'))
+          .backgroundColor($r('app.color.color_on_scrim_btn_bg'))
+          .borderRadius(Radius.BUTTON)
+          .height(44)
+          .width('70%')
+          .enabled(!this.lockBusy)
+          .onClick(() => {
+            this.submitPassword();
+          })
+      } else if (this.lockMode === LOCK_MODE_SIMULATED) {
+        Button('模拟验证通过')
+          .fontSize(15)
+          .fontColor($r('app.color.color_on_scrim_btn_text'))
+          .backgroundColor($r('app.color.color_on_scrim_btn_bg'))
+          .borderRadius(Radius.BUTTON)
+          .height(44)
+          .width('70%')
+          .margin({ top: 8 })
+          .onClick(() => {
+            this.simulatedPass();
+          })
+      } else {
+        Button(this.lockBusy ? '验证中…' : '重新验证')
+          .fontSize(15)
+          .fontColor($r('app.color.color_on_scrim_btn_text'))
+          .backgroundColor($r('app.color.color_on_scrim_btn_bg'))
+          .borderRadius(Radius.BUTTON)
+          .height(44)
+          .width('70%')
+          .margin({ top: 8 })
+          .enabled(!this.lockBusy)
+          .onClick(() => {
+            this.runSystemAuth();
+          })
+        if (this.hasAppPassword) {
+          Button('使用密码解锁')
+            .fontSize(14)
+            .fontColor($r('app.color.color_on_scrim'))
+            .backgroundColor($r('app.color.color_on_scrim_btn_ghost_bg'))
+            .borderRadius(Radius.BUTTON)
+            .height(42)
+            .width('70%')
+            .onClick(() => {
+              this.usePasswordUnlock();
+            })
+        }
+      }
+
+      // 逃生路：任何模式下都必须能离开，绝不再出现「点了没反应」的假取消
+      Button('退出应用')
+        .fontSize(14)
+        .fontColor($r('app.color.color_on_scrim'))
+        .backgroundColor($r('app.color.color_on_scrim_btn_ghost_bg'))
+        .borderRadius(Radius.BUTTON)
+        .height(42)
+        .width('70%')
+        .margin({ top: 2 })
+        .onClick(() => {
+          this.exitApp();
+        })
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+    .backgroundColor($r('app.color.color_scrim'))
+    // 遮罩必须吃掉下层交互，但绝不能吃掉自己的按钮：
+    // HitTestMode.Block 会阻塞子节点触摸测试（实测按钮点击无响应），故用 Default。
+    .hitTestBehavior(HitTestMode.Default)
+  }
+
+  /** R23-IA「事项」主 Tab：ItemsPage 分段容器（待办|历史流水），日历为页内视图切换 */
+  @Builder
+  buildItemsTab() {
+    ItemsPage({ wide: this.isWide, themeAccent: this.tone.accent })
+      .width('100%')
+      .height('100%')
+  }
+
+  /** 洞察主 Tab：InsightsPage 已改为无 Navigation / 无 Scroll 的 List 主体 */
+  @Builder
+  buildInsightsTab() {
+    InsightsPage()
+      .width('100%')
+      .height('100%')
+  }
+
+  /** R23-IA「AI 助理」主 Tab：ChatPage RAG 直达（embedded 隐藏返回行，标题由 Index 承载） */
+  @Builder
+  buildChatTab() {
+    ChatPage({ embedded: true, themeAccent: this.tone.accent })
+      .width('100%')
+      .height('100%')
+  }
+
+  /** 我的主 Tab：ProfilePage（账号/安全/个性化/AI 引擎/关于） */
+  @Builder
+  buildProfileTab() {
+    ProfilePage()
+      .width('100%')
+      .height('100%')
+  }
+
+
+
+  /** R39：按当前 Tab 取页面内容（宽屏左侧导航轨复用同一套页面） */
+  @Builder
+  buildActivePage() {
+    if (this.currentTab === 0) {
+      this.buildHomePage()
+    } else if (this.currentTab === 1) {
+      this.buildItemsTab()
+    } else if (this.currentTab === 2) {
+      this.buildInsightsTab()
+    } else if (this.currentTab === 3) {
+      this.buildChatTab()
+    } else {
+      this.buildProfileTab()
+    }
+  }
+
+  /**
+   * R39-DOCK-OFFICIAL：官方悬浮 TabBar 的单个页签。
+   *
+   * 与 R21 自绘格子的两点区别（都是上一版踩过的坑）：
+   *   ① 外层必须是 '100%' 的居中容器，内层才是固定尺寸的选中胶囊。
+   *      TabBar 的 item 布局盒由系统决定（悬浮态高 56vp，比可见胶囊高），
+   *      直接给固定高度会让色块在盒内偏上、看起来"飘出"胶囊。
+   *   ② 不再挂 onClick：TabBar 的点击由 Tabs 自己处理并回调 onChange，
+   *      自己再加一层会和系统切换重复触发。
+   */
+  @Builder
+  dockTabItem(title: string, icon: Resource, iconActive: Resource, index: number) {
+    Column() {
+      Column({ space: 2 }) {
+        SymbolGlyph(this.currentTab === index ? iconActive : icon)
+          .fontSize(22)
+          // R21-DARKMODE：未选中灰走资源对（dark 档调亮），不写死色值
+          .fontColor([this.currentTab === index ? Color.White : $r('app.color.color_dock_inactive')])
+        Text(title)
+          .fontFamily(Typography.SANS_FAMILY)
+          .fontSize(10)
+          .fontWeight(this.currentTab === index ? FontWeight.Medium : FontWeight.Normal)
+          .fontColor(this.currentTab === index ? Color.White : $r('app.color.color_dock_inactive'))
+      }
+      .width(60)
+      .height(44)
+      .justifyContent(FlexAlign.Center)
+      // 选中态仍用主题强调色实心胶囊：材质背板由系统画，选中块由我们画，
+      // 二者叠加就是 HDS 那套「玻璃板上浮一颗彩色药丸」的观感。
+      .backgroundColor(this.currentTab === index ? this.tone.accent : Color.Transparent)
+      .borderRadius(22)
+      .animation({ duration: 200, curve: Curve.Friction })
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+  }
+
+
+  /**
+   * 首页。R21-STEP1：整页改为单一纵向 List。
+   *
+   * 旧实现是 Refresh > Scroll > Column：滚动体不是 List，与「全 App 统一骨架」不符；
+   * 末尾缓冲只有 100vp（SCROLL_END_CLEARANCE），在 expandSafeArea(BOTTOM) 把视口
+   * 延伸到手势条之后仍不够，最后一张卡会被悬浮 Dock 压住。
+   * 现在画报 / 导入卡 / 简报 / 洞察入口 / AI 建议 / 分类行 / 情报卡全部是 ListItem，
+   * 底部用 contentEndOffset 留 120vp（不是 padding：padding 会把滚动内容裁在内沿形成硬切边）。
+   */
+  @Builder
+  /** R28 首页平板双栏：左列表右详情，窄屏保持原单栏 */
+  buildHomePage() {
+    if (this.isWide) {
+      // R33：1:2 比例——左栏 Master 占 1/3，右栏 Detail 占 2/3
+      Row({ space: 0 }) {
+        // ——— 左栏（layoutWeight 1）：紧凑概览 + 分类 + 情报流 ———
+        Column() {
+          this.homeSidebar()
+        }
+        .layoutWeight(1)
+        .height('100%')
+        .backgroundColor($r('app.color.color_bg_page'))
+        .padding({ left: Layout.SPLIT_SIDEBAR_PADDING, right: Layout.SPLIT_SIDEBAR_PADDING })
+
+        // R36：极淡发丝分割线（0.5vp + 5% 黑）。
+        // 不再用 Divider 组件：vertical Divider 的默认高度受父容器 alignItems 影响，
+        // 且默认 strokeWidth=1 会让"线"比容器更宽、在不同密度屏上画出深浅不一的竖条
+        // （用户反馈的"图1中间神秘竖线"）。改用空白 Column 明确指定宽高，只留 1px。
+        this.splitHairline()
+
+        // ——— 右栏（layoutWeight 2）：选中详情 / 空状态 ———
+        Column() {
+          if (this.homeSelectedId > 0) {
+            // R36：顶部安全区改由 TodoDetail 内部首项承担（见 TodoDetail.topInset），
+            // 原因：右栏塞的是嵌套 Navigation，外层 spacer 在嵌套容器测量异常时会被吃掉，
+            // 表现为标题（AI 提炼 / 任务名）被 Navigation 标题栏裁掉。放进滚动内容里
+            // 与全 App 其它页的 CONTENT_TOP_INSET 口径一致，永不裁切。
+            TodoDetail({
+              embedded: true,
+              taskId: this.homeSelectedId,
+              topInset: this.splitTopInset()
+            })
+              .layoutWeight(1)
+              .width('100%')
+          } else {
+            Column() {
+              Row().width('100%').height(this.splitTopInset())
+              EmptyState({
+                icon: $r('sys.symbol.square_grid_2x2'),
+                title: '选择左侧任意条目',
+                subtitle: 'AI 提炼的时间、地点、人物与摘要会显示在这里'
+              })
+            }
+            .width('100%')
+            .layoutWeight(1)
+            .justifyContent(FlexAlign.Center)
+          }
+        }
+        .layoutWeight(2)
+        .height('100%')
+        .backgroundColor($r('app.color.color_bg_card'))
+        .padding({ left: Layout.SPLIT_CONTENT_PADDING, right: Layout.SPLIT_CONTENT_PADDING })
+      }
+      .width('100%')
+      .height('100%')
+      .backgroundColor($r('app.color.color_bg_page'))
+    } else {
+      this.buildHomeSingleColumn()
+    }
+  }
+
+  /**
+   * R36：分栏右栏顶部安全区（vp）。
+   *
+   * 取「标题栏高度」与「系统状态栏避让 + 8vp 呼吸位」的较大值：
+   * 竖屏平板状态栏约 24~32vp，Navigation Mini 标题栏约 65~68vp，
+   * 取 max 保证任何形态下标题都不会被压到标题栏下面。
+   */
+  private splitTopInset(): number {
+    return Math.max(Layout.CONTENT_TOP_GAP, Math.round(this.topInset) + 8);
+  }
+
+  /**
+   * R36：双栏发丝分割线。
+   * 明确给定 0.5vp × 100%，不依赖 Divider 的默认尺寸推导——
+   * 这是"神秘竖线"的根因（Divider 垂直态默认 strokeWidth 1vp，
+   * 在 3x 屏上渲染成 3 个物理像素的深灰竖条，视觉上比卡片还抢眼）。
+   */
+  @Builder
+  splitHairline() {
+    Column()
+      .width(0.5)
+      .height('100%')
+      .backgroundColor($r('app.color.color_card_hairline'))
+  }
+
+  /** R28 首页左栏：紧凑概览 + 分类栏 + 情报流（每项可选中） */
+  @Builder
+  homeSidebar() {
+    Column() {
+      List({ space: Layout.SPLIT_LIST_GAP }) {
+        ListItem() {
+          // R38：标题栏已隐藏，只留状态栏下呼吸位
+          Row().width('100%').height(Layout.CONTENT_TOP_GAP)
+        }
+        // R32：AI 导语——问候 + 日期 + AI 简报（暖色留白风格）
+        ListItem() {
+          this.buildSidebarGreeting()
+        }
+        // R36：恢复「手动导入群消息」入口（R33 重排时被误删）。
+        // 位置：AI 导语下方、统计卡片上方——用户扫完"今天该做什么"，
+        // 下一步动作就是"把新消息喂进来"，动线最短。
+        ListItem() {
+          this.buildImportEntry()
+        }
+        // 紧凑概览：一行统计
+        ListItem() {
+          this.compactOverview()
+        }
+        ListItem() {
+          this.buildCategoryBar()
+        }
+        if (this.isLoading && this.filteredItems.length === 0) {
+          ListItem() {
+            this.buildFeedSkeleton()
+          }
+        } else if (this.filteredItems.length === 0) {
+          ListItem() {
+            this.buildFeedEmpty()
+          }
+        } else {
+          ForEach(this.filteredItems, (item: IntelligenceItem) => {
+            ListItem() {
+              Row({ space: 0 }) {
+                Column() {
+                  IntelligenceCard({
+                    item: item,
+                    onComplete: (id: number) => {
+                      this.markItemCompleted(id);
+                    },
+                    onShare: (it: IntelligenceItem) => {
+                      this.shareItem(it);
+                    },
+                    onSelect: (it: IntelligenceItem) => {
+                      this.homeSelectedId = it.id;
+                    }
+                  })
+                }
+                .layoutWeight(1)
+              }
+              .width('100%')
+              .borderRadius(10)
+              // R30：选中态左边框指示条（替代 height('100%') 指示条，避免撑满全屏）
+              .borderWidth({ left: (this.homeSelectedId === item.id) ? 3 : 0 })
+              .borderColor({ left: (this.homeSelectedId === item.id) ? this.tone.accent : Color.Transparent })
+              .backgroundColor(this.homeSelectedId === item.id
+                ? $r('app.color.color_bg_card')
+                : Color.Transparent)
+              .onClick(() => {
+                this.homeSelectedId = item.id;
+              })
+            }
+          }, (item: IntelligenceItem): string =>
+            item.id.toString() + '_' + item.isCompleted.toString() + '_' + item.summary)
+        }
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .scrollBar(BarState.Off)
+      .edgeEffect(EdgeEffect.Spring)
+      .fadingEdge(false)
+      .contentEndOffset(Layout.LIST_BOTTOM_CLEARANCE + this.bottomInset)
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+    }
+    .width('100%')
+    .height('100%')
+  }
+  /** R32 首页左栏 AI 导语：问候 + 日期 + AI 简报（Hearthly 留白风格） */
+  @Builder
+  buildSidebarGreeting() {
+    Column({ space: 6 }) {
+      Text(this.greeting + ' · ' + this.dateLabel)
+        .fontFamily(Typography.FAMILY)
+        .fontSize(15)
+        .fontWeight(Weight.TITLE)
+        .fontColor($r('app.color.color_text_primary'))
+        .width('100%')
+      Text(this.aiText.length > 0 ? this.aiText : '繁乱群言，化作 AI 耳语')
+        .fontFamily(Typography.SANS_FAMILY)
+        .fontSize(12)
+        .fontColor($r('app.color.color_text_secondary'))
+        .lineHeight(18)
+        .width('100%')
+        .maxLines(3)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .width('100%')
+    .padding({ left: 8, right: 8, top: 4, bottom: 8 })
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  /**
+   * R36：手动导入群消息入口（左栏顶部，AI 导语下方 / 统计卡片上方）。
+   *
+   * 交互重构：不再用「光秃秃一个 TextInput 占位置」——
+   * 整块暖沙虚线卡可点，拉起半模态面板（bindSheet），面板里才是 TextArea + 确认提炼。
+   * 这样左栏首屏留给"今天要做什么"，导入是一个明确的动作而不是一块常驻输入框。
+   */
+  @Builder
+  buildImportEntry() {
+    Row({ space: 8 }) {
+      Text('＋')
+        .fontFamily(Typography.SANS_FAMILY)
+        .fontSize(15)
+        .fontWeight(Weight.TITLE)
+        .fontColor(this.tone.accent)
+      Text(this.importEntryLabel())
+        .fontFamily(Typography.SANS_FAMILY)
+        .fontSize(13.5)
+        .fontWeight(Weight.TITLE)
+        .fontColor(this.tone.accent)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .width('100%')
+    .padding({ top: 12, bottom: 12, left: 12, right: 12 })
+    .justifyContent(FlexAlign.Center)
+    .alignItems(VerticalAlign.Center)
+    .backgroundColor($r('app.color.color_card_sand'))
+    .borderRadius(Radius.BUTTON)
+    // 虚线框：暗示"这里是一个可以点开的入口"，不是输入框本身
+    .border({ width: 1, color: this.tone.accent, style: BorderStyle.Dashed })
+    .onClick(() => {
+      this.showImportSheet = true;
+    })
+    .bindSheet(this.showImportSheet, this.importSheet(), {
+      // FIT_CONTENT：面板高度贴合内容。用 MEDIUM 会在平板上拉成近全屏，
+      // 按钮下方留一大片空白（R36 实测 h5），观感像"内容没加载完"。
+      height: SheetSize.FIT_CONTENT,
+      dragBar: true,
+      showClose: false,
+      backgroundColor: $r('app.color.color_bg_card'),
+      // V2 无 $$ 双向绑定：面板被下滑关闭时同步复位状态，避免下次点不开
+      onDisappear: () => {
+        this.showImportSheet = false;
+      }
+    })
+  }
+
+  /** 入口文案：有草稿时提示"继续导入"，避免用户以为内容丢了 */
+  private importEntryLabel(): string {
+    const n: number = this.injectText.trim().length;
+    return n > 0 ? ('继续导入草稿（' + n + ' 字）') : '手动导入群消息';
+  }
+
+  /** R36：手动导入半模态面板（TextArea + 确认提炼） */
+  @Builder
+  importSheet() {
+    Column({ space: 14 }) {
+      Row() {
+        Text('手动导入群消息')
+          .fontFamily(Typography.FAMILY)
+          .fontSize(18)
+          .fontWeight(Weight.TITLE)
+          .fontColor($r('app.color.color_text_primary'))
+        Blank()
+        Text('✕')
+          .fontFamily(Typography.SANS_FAMILY)
+          .fontSize(16)
+          .fontColor($r('app.color.color_text_tertiary'))
+          .padding(8)
+          .onClick(() => {
+            this.showImportSheet = false;
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Text('把群里的整段消息粘进来，AI 会提炼出待办、截止时间、地点和人名。')
+        .fontFamily(Typography.SANS_FAMILY)
+        .fontSize(12)
+        .fontColor($r('app.color.color_text_tertiary'))
+        .width('100%')
+        .lineHeight(18)
+
+      TextArea({
+        text: this.injectText,
+        placeholder: '例如：@我 明天下午3点前请提交报名表，地点在第一会议室'
+      })
+        .width('100%')
+        .height(132)
+        .fontSize(14)
+        .fontFamily(Typography.SANS_FAMILY)
+        .fontColor($r('app.color.color_text_primary'))
+        .placeholderColor($r('app.color.color_text_tertiary'))
+        .backgroundColor($r('app.color.color_input_bg'))
+        .borderRadius(Radius.BUTTON)
+        .padding(12)
+        // 默认光标是系统蓝——这里必须显式绑定主题色（系统蓝清洗项之一）
+        .caretColor(this.tone.accent)
+        .onChange((value: string) => {
+          this.injectText = value;
+          ContinuationStateService.getInstance().setDraftText(value);
+        })
+
+      Row({ space: 12 }) {
+        Text('取消')
+          .fontFamily(Typography.SANS_FAMILY)
+          .fontSize(14)
+          .fontColor($r('app.color.color_text_secondary'))
+          .textAlign(TextAlign.Center)
+          .layoutWeight(1)
+          .height(44)
+          .backgroundColor($r('app.color.color_card_sand'))
+          .borderRadius(Radius.BUTTON)
+          .onClick(() => {
+            this.showImportSheet = false;
+          })
+        Text(this.lvActive ? '提炼中…' : '确认提炼')
+          .fontFamily(Typography.SANS_FAMILY)
+          .fontSize(14)
+          .fontWeight(Weight.TITLE)
+          .fontColor(Color.White)
+          .textAlign(TextAlign.Center)
+          .layoutWeight(2)
+          .height(44)
+          .backgroundColor(this.tone.accent)
+          .borderRadius(Radius.BUTTON)
+          .onClick(() => {
+            if (this.lvActive) {
+              return;
+            }
+            this.showImportSheet = false;
+            this.injectTestMessage();
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .padding({ left: 20, right: 20, top: 8, bottom: 20 })
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  /** R28 紧凑概览：统计一行卡片 */
+  @Builder
+  compactOverview() {    Row({ space: 12 }) {
+      Column({ space: 2 }) {
+        Text(this.todoCount.toString())
+          .fontSize(20).fontWeight(FontWeight.Bold)
+          .fontColor(this.tone.accent)
+        Text('待办').fontSize(10).fontColor($r('app.color.color_text_tertiary'))
+      }.layoutWeight(1).alignItems(HorizontalAlign.Center)
+      Column({ space: 2 }) {
+        Text(this.completedCount.toString())
+          .fontSize(20).fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.color_text_primary'))
+        Text('已完成').fontSize(10).fontColor($r('app.color.color_text_tertiary'))
+      }.layoutWeight(1).alignItems(HorizontalAlign.Center)
+      Column({ space: 2 }) {
+        Text(this.todayItems.length.toString())
+          .fontSize(20).fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.color_text_primary'))
+        Text('今日').fontSize(10).fontColor($r('app.color.color_text_tertiary'))
+      }.layoutWeight(1).alignItems(HorizontalAlign.Center)
+    }
+    .width('100%')
+    .padding({ top: 12, bottom: 12, left: 8, right: 8 })
+    .backgroundColor($r('app.color.color_bg_card'))
+    .borderRadius(Radius.CARD)
+  }
+
+  /** 原单栏首页逻辑（窄屏路径，内容不变） */
+  @Builder
+  buildHomeSingleColumn() {
+    Column({ space: 0 }) {
+      Refresh({ refreshing: this.isLoading, offset: 40 }) {
+        List({ space: 0 }) {
+          // 顶部让位：标题栏高度。内容从这里起，向上滚动时穿过玻璃标题栏（R18 口径不变）
+          ListItem() {
+            // R38：标题栏已隐藏，只留状态栏下呼吸位
+            Row().width('100%').height(Layout.CONTENT_TOP_GAP)
+          }
+
+          ListItem() {
+            PosterHeader({
+              greeting: this.greeting,
+              dateLabel: this.dateLabel,
+              aiText: this.aiText,
+              aiSource: this.aiSource,
+              todoCount: this.todoCount,
+              completedCount: this.completedCount,
+              weekActivity: this.weekActivity,
+              mentionCount: this.mentionCount,
+              importantCount: this.importantCount,
+              todayCount: this.todayItems.length,
+              dueHint: this.dueHint,
+              accent: this.tone.accent,
+              accentSoft: this.tone.accentSoft,
+              gradientTop: this.tone.gradientTop,
+              gradientMid: this.tone.gradientMid,
+              gradientBottom: this.tone.gradientBottom,
+              glow: this.tone.glow,
+              isDark: this.isDark,
+              onTodoTap: () => {
+                // R37：清理重复赋值（原同一行写两次，无功能差异但误导阅读）
+                this.currentTab = 1;
+              }
+            })
+          }
+
+          ListItem() {
+            this.buildImportCard()
+          }
+
+          if (this.showMorningBrief) {
+            ListItem() {
+              this.buildBriefCard()
+            }
+          }
+
+          // R37：洞察 + AI 问答合并为一行双格工具入口。
+          // 旧版两张整宽入口卡各占 ~64vp，一屏内情报流被压到第四屏；
+          // 合并后只占一格（~64vp），把首屏让位给导入与情报流本身。
+          ListItem() {
+            this.buildToolRow()
+          }
+
+          // R21-DEDUP：删除独立的「AI 建议」卡。
+          // 顶部 PosterHeader 里已有「AI 简报」，两张卡都是 AI 文案、产品定位重复，
+          // 一屏出现两段 AI 生成的话非常啰嗦。腾出的空间留给导入卡与待办列表。
+          ListItem() {
+            this.buildCategoryBar()
+          }
+
+          // ——— 情报流：加载骨架 / 错误态 / 空态 / 卡片 ———
+          if (this.isLoading && this.filteredItems.length === 0) {
+            ListItem() {
+              this.buildFeedSkeleton()
+            }
+          } else if (this.loadError) {
+            ListItem() {
+              this.buildFeedError()
+            }
+          } else if (this.filteredItems.length === 0) {
+            ListItem() {
+              this.buildFeedEmpty()
+            }
+          } else {
+            ForEach(this.filteredItems, (item: IntelligenceItem) => {
+              ListItem() {
+                IntelligenceCard({
+                  item: item,
+                  onComplete: (id: number) => {
+                    this.markItemCompleted(id);
+                  },
+                  onShare: (item: IntelligenceItem) => {
+                    this.shareItem(item);
+                  }
+                })
+              }
+              // R21-REV：卡片间距统一 16vp（任务书 Step 3 口径）
+              .margin({ bottom: 16 })
+            }, (item: IntelligenceItem): string => item.id.toString())
+          }
+        }
+        .width('100%')
+        .height('100%')
+        .padding({ left: 20, right: 20 })
+        .scrollBar(BarState.Off)
+        // R21-BUGFIX：空态下关掉弹性回弹。内容不足一屏时 Spring 会让整页跟着
+        // 拖拽/误触上下弹一下，与空状态的静态陈述冲突；有卡片时保留回弹手感。
+        .edgeEffect(this.filteredItems.length === 0 ? EdgeEffect.None : EdgeEffect.Spring)
+        .fadingEdge(false)
+        .contentEndOffset(this.listClearance())
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .onRefreshing(() => {
+        this.refreshData();
+      })
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(Color.Transparent)
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+  }
+
+  @Builder
+  buildImportCard() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      Column({ space: 10 }) {
+        Row() {
+          AppText({
+            content: '导入一条群消息',
+            textSize: FontSize.CARD_TITLE,
+            textWeight: 500,
+            textColor: $r('app.color.color_text_primary'),
+            tracking: Typography.TITLE_TRACKING
+          })
+            .layoutWeight(1)
+          AppText({ content: '粘贴或分享', textSize: FontSize.CAPTION, textColor: $r('app.color.color_text_tertiary') })
+        }
+        .width('100%')
+
+        TextInput({ text: this.injectText, placeholder: '粘贴群消息，例如：@我 明天下午3点前请提交报名表' })
+          .fontSize(FontSize.BODY)
+          .backgroundColor($r('app.color.color_input_bg'))
+          .borderRadius(Radius.BUTTON)
+          .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+          // 默认光标为系统蓝，显式绑定主题色（系统蓝清洗）
+          .caretColor(this.tone.accent)
+          .placeholderColor($r('app.color.color_text_tertiary'))
+          .onChange((value: string) => {
+            this.injectText = value;
+            // 接续源端：同步草稿到应用级状态桥（不改业务主链路）
+            ContinuationStateService.getInstance().setDraftText(value);
+          })
+
+        Button('导入并提炼')
+          .fontSize(FontSize.BODY)
+          .fontWeight(Weight.TITLE)
+          // R21-COLOR：主操作按钮统一引用主题主色（tone.accent），
+          // 不再写死黑色。旧版 borderRadius(12) 在 44 高按钮上只剩"方角"观感，
+          // 现按设计规范改为 24 圆角 + 48 高。
+          .fontColor(Color.White)
+          .backgroundColor(this.tone.accent)
+          .borderRadius(24)
+          .height(48)
+          .width('100%')
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: MotionToken.PRESS_SCALE })
+          .animation({ curve: MotionToken.bouncy, duration: MotionToken.DURATION })
+          .onClick(() => {
+            this.injectTestMessage();
+          })
+
+        // R21-LIVEVIEW 降级态：实况窗不可用（模拟器/无 AGC 权益/服务未开启）时，
+        // 进度回落为导入卡下方的细进度条；实况窗可用时由系统胶囊呈现，此处不画。
+        if (this.lvActive && this.lvFallback) {
+          Column({ space: 6 }) {
+            Text('正在提炼… ' + this.lvProgress + '%')
+              .fontFamily(Typography.SANS_FAMILY)
+              .fontSize(12)
+              .fontColor($r('app.color.color_text_secondary'))
+            Stack({ alignContent: Alignment.Start }) {
+              Row()
+                .width('100%')
+                .height(4)
+                .borderRadius(2)
+                .backgroundColor(this.tone.accentSoft)
+              Row()
+                .width(this.lvProgress.toString() + '%')
+                .height(4)
+                .borderRadius(2)
+                .backgroundColor(this.tone.accent)
+                .animation({ duration: 160, curve: Curve.EaseOut })
+            }
+            .width('100%')
+            .height(4)
+          }
+          .width('100%')
+        }
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .padding(20)
+      .backgroundColor($r('app.color.color_surface_glass'))
+      .backgroundBlurStyle(BlurStyle.Thin, { policy: BlurStyleActivePolicy.ALWAYS_ACTIVE })
+      .borderRadius(Radius.CARD)
+      .shadow(ShadowToken.raised.near)
+    }
+    .width('100%')
+    .borderRadius(Radius.CARD)
+    .backgroundColor(Color.Transparent)
+    .shadow(ShadowToken.raised.far)
+    .margin({ top: 16, bottom: Spacing.XL })
+  }
+
+  /** 累计统计提示卡（可关闭）。R19 保留原逻辑与文案口径，仅下移到信息流内。 */
+  @Builder
+  buildBriefCard() {
+    Row({ space: 12 }) {
+      Text('📰')
+        .fontFamily(Typography.FAMILY)
+        .fontSize(24)
+      Column({ space: 2 }) {
+        AppText({
+          content: '累计统计',
+          textSize: FontSize.BODY,
+          textWeight: 500,
+          textColor: $r('app.color.color_text_primary'),
+          tracking: Typography.TITLE_TRACKING
+        })
+        Text(`全部未处理 · @我 ${this.mentionCount} · 待办 ${this.todoCount} · 重要 ${this.importantCount}`)
+          .fontFamily(Typography.FAMILY)
+          .fontSize(12)
+          .fontColor($r('app.color.color_text_secondary'))
+        Text('下方列表仅展示今日情报，统计为全部历史累计')
+          .fontFamily(Typography.FAMILY)
+          .fontSize(FontSize.MICRO)
+          .fontWeight(Weight.LIGHT)
+          .fontColor($r('app.color.color_text_tertiary'))
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Text('✕')
+        .fontFamily(Typography.FAMILY)
+        .fontSize(16)
+        .fontColor($r('app.color.color_text_tertiary'))
+        .onClick(() => {
+          this.closeMorningBrief();
+        })
+    }
+    .width('100%')
+    .padding(Spacing.MD)
+    // R21-STEP3：去掉绿色底（与 Hearthly 的中性底冲突），改为白底 + 极浅阴影
+    .backgroundColor($r('app.color.color_bg_card'))
+    .borderRadius(Radius.PANEL)
+    .shadow(ShadowToken.hearthInner)
+    .margin({ bottom: Spacing.MD })
+  }
+
+  /**
+   * 分类标签行。R19 由 Tabs 改为标签行：Tabs 的 TabContent 会自带裁剪与嵌套滚动，
+   * 与"整页单一滚动体"冲突；筛选逻辑仍走 filterByTab()，业务口径零改动。
+   */
+  // R22-FINAL 死代码清理：buildAgentTipCard（R19-3 主动 Agent 洞察卡）自
+  // R21-DEDUP 起已无渲染树调用点，本体与配套状态/方法链整体删除。
+
+  /** 数据洞察入口：放在信息流靠前位置，避免画报区被功能入口污染 */
+  /**
+   * R37：首页工具行——「数据洞察」与「AI 问答」各一格，替代旧版两张整宽入口卡。
+   * 单格 = 符号图标 + 标题 + 微副标 + 主题色箭头；两格之间发丝线分隔。
+   * 这两个入口是「次要路径」，视觉权重必须低于导入卡与情报卡（Hearthly 密度原则：
+   * 首屏只保留一条主行动线 + 一条信息流，其余入口降为一行）。
+   */
+  @Builder
+  buildToolCell(title: string, subtitle: string, icon: Resource, index: number) {
+    Row({ space: 10 }) {
+      SymbolGlyph(icon)
+        .fontSize(18)
+        .fontColor([this.tone.accent])
+        .width(36)
+        .height(36)
+        .borderRadius(10)
+        .backgroundColor(this.tone.accentSoft)
+
+      Column({ space: 2 }) {
+        Text(title)
+          .fontFamily(Typography.SANS_FAMILY)
+          .fontSize(FontSize.BODY)
+          .fontWeight(Weight.TITLE)
+          .fontColor($r('app.color.color_text_primary'))
+          .maxLines(1)
+        Text(subtitle)
+          .fontFamily(Typography.SANS_FAMILY)
+          .fontSize(FontSize.MICRO)
+          .fontWeight(Weight.LIGHT)
+          .fontColor($r('app.color.color_text_tertiary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Text('›')
+        .fontFamily(Typography.FAMILY)
+        .fontSize(18)
+        .fontColor(this.tone.accent)
+    }
+    .layoutWeight(1)
+    .padding({ left: 14, right: 12, top: 14, bottom: 14 })
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: MotionToken.PRESS_SCALE })
+    .onClick(() => {
+      // R23-IA：洞察 / AI 问答都是主 Tab 直达，不再走路由
+      this.currentTab = index;
+    })
+  }
+
+  @Builder
+  buildToolRow() {
+    Row({ space: 0 }) {
+      this.buildToolCell('数据洞察', '30 天节奏与画像', $r('sys.symbol.square_grid_2x2'), 2)
+      Column()
+        .width(0.5)
+        .height(36)
+        .backgroundColor($r('app.color.color_card_hairline'))
+      this.buildToolCell('AI 问答', '检索消息库提问', $r('sys.symbol.message'), 3)
+    }
+    .width('100%')
+    .backgroundColor($r('app.color.color_bg_card'))
+    .borderRadius(Radius.CARD)
+    .shadow(ShadowToken.hearthCard)
+    .margin({ bottom: 16 })
+  }
+
+  /** @deprecated R37 起由 buildToolRow 取代，保留参考：旧版整宽洞察入口卡 */
+  @Builder
+  buildInsightsEntry() {
+    Row({ space: 12 }) {
+      Column({ space: 3 }) {
+        Text('数据洞察')
+          .fontFamily(Typography.FAMILY)
+          .fontSize(14)
+          .fontWeight(Weight.TITLE)
+          .fontColor($r('app.color.color_text_primary'))
+        Text('近 30 天节奏 · 时段分布 · 来源画像')
+          .fontFamily(Typography.FAMILY)
+          .fontSize(FontSize.MICRO)
+          .fontWeight(Weight.LIGHT)
+          .fontColor($r('app.color.color_text_tertiary'))
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Text('›')
+        .fontFamily(Typography.FAMILY)
+        .fontSize(18)
+        .fontColor(this.tone.accent)
+    }
+    .width('100%')
+    .padding({ left: 18, right: 18, top: 16, bottom: 16 })
+    // R21-STEP3（Hearthly）：入口卡改为白底 + 极浅阴影，强调色只留给箭头，
+    // 避免整页出现第二块"有颜色的卡"（旧版是 accentSoft 蓝底，抢了大卡的视线）。
+    .backgroundColor($r('app.color.color_bg_card'))
+    .borderRadius(Radius.CARD)
+    .shadow(ShadowToken.hearthCard)
+    .margin({ bottom: 16 })
+    .onClick(() => {
+      // R21-STEP2：洞察已是独立 Tab，不再走路由（原路由会在 Tabs 之上再压一层页面）
+      // R37：已废弃由 buildToolRow 取代，此处仅清理历史遗留的重复赋值
+      this.currentTab = 2;
+    })
+  }
+
+  /**
+   * R22（第五优先级）：RAG 问答入口。
+   * 与「数据洞察」同款白底入口卡，点击进入对话页（本地检索 + 大模型生成）。
+   */
+  @Builder
+  buildChatEntry() {
+    Row({ space: 12 }) {
+      Column({ space: 3 }) {
+        Text('AI 问答')
+          .fontFamily(Typography.FAMILY)
+          .fontSize(14)
+          .fontWeight(Weight.TITLE)
+          .fontColor($r('app.color.color_text_primary'))
+        Text('本地检索消息库 · 大模型生成回答')
+          .fontFamily(Typography.FAMILY)
+          .fontSize(FontSize.MICRO)
+          .fontWeight(Weight.LIGHT)
+          .fontColor($r('app.color.color_text_tertiary'))
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Text('›')
+        .fontFamily(Typography.FAMILY)
+        .fontSize(18)
+        .fontColor(this.tone.accent)
+    }
+    .width('100%')
+    .padding({ left: 18, right: 18, top: 16, bottom: 16 })
+    .backgroundColor($r('app.color.color_bg_card'))
+    .borderRadius(Radius.CARD)
+    .shadow(ShadowToken.hearthCard)
+    .margin({ bottom: 16 })
+    .onClick(() => {
+      // R23-IA：AI 问答入口由二级路由改为「AI 助理」主 Tab 直达
+      this.currentTab = 3;
+    })
+  }
+
+  @Builder
+  buildCategoryBar() {
+    Row({ space: 8 }) {
+      ForEach(this.categoryLabels, (label: string, index: number) => {
+        Text(label)
+          .fontFamily(Typography.FAMILY)
+          .fontSize(13)
+          .fontWeight(this.categoryTabIndex === index ? Weight.TITLE : Weight.BODY)
+          .fontColor(this.categoryTabIndex === index ? Color.White : $r('app.color.color_text_secondary'))
+          // R36：未选中不再铺 accentSoft（五枚浅赤陶胶囊并排 = 一整条浅红色块），
+          // 改为白底 + 发丝描边；选中才上主题色，视觉上"只有一个重点"。
+          .backgroundColor(this.categoryTabIndex === index
+            ? this.tone.accent
+            : $r('app.color.color_bg_card'))
+          .border({
+            width: 1,
+            color: this.categoryTabIndex === index
+              ? this.tone.accent
+              : $r('app.color.color_card_hairline')
+          })
+          .padding({ left: 15, right: 15, top: 8, bottom: 8 })
+          .borderRadius(Radius.CAPSULE)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: MotionToken.PRESS_SCALE })
+          // 切换时给选中标签一个弹入：缩放 + 动模糊，220ms 后模糊归零
+          .scale({ x: this.categoryTabIndex === index ? 1.0 : 0.96, y: this.categoryTabIndex === index ? 1.0 : 0.96 })
+          .motionBlur({ radius: this.chipBlur, anchor: { x: 0.5, y: 0.5 } })
+          .animation({ curve: MotionToken.bouncy, duration: MotionToken.DURATION })
+          .onClick(() => {
+            this.getUIContext().animateTo({
+              duration: 200,
+              curve: MotionToken.bouncy,
+              onFinish: () => {
+                this.chipBlur = 0;
+              }
+            }, () => {
+              this.categoryTabIndex = index;
+              this.chipBlur = 6;
+            });
+            this.filterByTab();
+          })
+      }, (label: string): string => label)
+    }
+    .width('100%')
+    .margin({ top: 4, bottom: 12 })
+  }
+
+  /**
+   * R21-STEP1：情报流三态拆成独立的 ListItem 内容。
+   * 旧实现把三态与卡片列表全塞在一个 Column 里，作为 List 的唯一子节点，
+   * 既失去列表虚拟化，也让"每种状态都应是列表项"的结构不可见。
+   */
+  @Builder
+  buildFeedSkeleton() {
+    Column({ space: 10 }) {
+      ForEach([0, 1, 2, 3], () => {
+        Row({ space: 12 }) {
+          Column()
+            .width(36)
+            .height(18)
+            .borderRadius(6)
+            .backgroundColor($r('app.color.color_skeleton'))
+
+          Column({ space: 8 }) {
+            Column()
+              .width('80%')
+              .height(16)
+              .borderRadius(4)
+              .backgroundColor($r('app.color.color_skeleton'))
+            Column()
+              .width('50%')
+              .height(12)
+              .borderRadius(4)
+              .backgroundColor($r('app.color.color_skeleton_secondary'))
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+        }
+        .width('100%')
+        .padding(20)
+        .backgroundColor($r('app.color.color_bg_card'))
+        .borderRadius(Radius.CARD)
+        .shadow(ShadowToken.flat.near)
+      }, (index: number): string => index.toString())
+    }
+    .width('100%')
+  }
+
+  @Builder
+  buildFeedError() {
+    ErrorState({
+      title: '数据加载失败',
+      subtitle: '数据库读取异常，请重试或重启应用',
+      actionLabel: '重新加载',
+      onRetry: () => {
+        this.refreshData();
+      }
+    })
+  }
+
+  @Builder
+  buildFeedEmpty() {
+    EmptyState({
+      icon: $r('sys.symbol.doc_text'),
+      title: '暂无情报',
+      subtitle: '在上方粘贴一条群消息，或用系统分享发送到本应用，AI 会自动提炼其中的待办与重要信息',
+      actionLabel: '清空输入',
+      onAction: () => {
+        this.injectText = '';
+      }
+    })
+      .margin({ top: 8 })
+  }
+
+}
+
+@ComponentV2
+struct IntelligenceCard {
+  @Param item: IntelligenceItem = new IntelligenceItem();
+  @Param onComplete: (id: number) => void = () => {};
+  @Param onShare: (item: IntelligenceItem) => void = () => {};
+  @Param onSelect: (item: IntelligenceItem) => void = () => {};
+  @Local pressed: boolean = false;
+
+  getCategoryColor(): ResourceColor {
+    switch (this.item.category) {
+      case IntelligenceCategory.MENTION_ME: return $r('app.color.color_tag_mention');
+      case IntelligenceCategory.TODO: return $r('app.color.color_todo_accent');
+      case IntelligenceCategory.IMPORTANT: return $r('app.color.color_tag_important');
+      case IntelligenceCategory.OTHER: return $r('app.color.color_tag_other');
+      default: return $r('app.color.color_disabled');
+    }
+  }
+
+  getCategoryLabel(): string {
+    switch (this.item.category) {
+      case IntelligenceCategory.MENTION_ME: return '@我';
+      case IntelligenceCategory.TODO: return '待办';
+      case IntelligenceCategory.IMPORTANT: return '重要';
+      default: return '其他';
+    }
+  }
+
+  /**
+   * TASK-03-R1：来源标签与置信度分档互相独立。
+   * api 来源按置信度三档配色；rule / legacy 来源固定灰色。
+   */
+  isApiSource(): boolean {
+    return this.item.processSource === 'api';
+  }
+
+  getConfidenceColor(): ResourceColor {
+    if (this.isApiSource()) {
+      if (this.item.confidence >= 0.8) {
+        return $r('app.color.color_todo_accent');
+      } else if (this.item.confidence >= 0.6) {
+        return $r('app.color.color_tag_important');
+      }
+    }
+    return $r('app.color.color_disabled');
+  }
+
+  getConfidenceLabel(): string {
+    if (this.item.processSource === 'rule') {
+      return '规则';
+    }
+    if (this.isApiSource()) {
+      if (this.item.confidence >= 0.8) {
+        return '高置信';
+      } else if (this.item.confidence >= 0.6) {
+        return '中置信';
+      }
+      return '低置信';
+    }
+    // legacy（v4 迁移前历史数据）及其他未知值
+    return '历史';
+  }
+
+  isOverdue(): boolean {
+    if (this.item.category !== IntelligenceCategory.TODO || this.item.isCompleted) {
+      return false;
+    }
+    if (!this.item.dueTime) {
+      return false;
+    }
+    const dueTime = new Date(this.item.dueTime).getTime();
+    return dueTime < Date.now();
+  }
+
+  getTitleColor(): ResourceColor {
+    if (this.isOverdue()) {
+      return $r('app.color.color_overdue');
+    }
+    return $r('app.color.color_text_primary');
+  }
+
+  build() {
+    Row({ space: 12 }) {
+      Text(this.getCategoryLabel())
+        .fontFamily(Typography.FAMILY)
+        .fontSize(11)
+        .fontColor(Color.White)
+        .backgroundColor(this.getCategoryColor())
+        .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+        .borderRadius(6)
+
+      Column({ space: 4 }) {
+        Text(this.item.summary)
+          .fontFamily(Typography.FAMILY)
+          .fontSize(14)
+          .fontColor(this.getTitleColor())
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .decoration({ type: this.item.isCompleted ? TextDecorationType.LineThrough : TextDecorationType.None })
+
+        Row({ space: 8 }) {
+          Text(this.item.appName)
+            .fontFamily(Typography.FAMILY)
+            .fontSize(11)
+            .fontColor($r('app.color.color_text_tertiary'))
+          if (this.item.sender) {
+            Text(this.item.sender)
+              .fontFamily(Typography.FAMILY)
+              .fontSize(11)
+              .fontColor($r('app.color.color_text_tertiary'))
+          }
+          Blank()
+          // 来源/置信度标签（api 三档、rule 规则、legacy 历史）
+          Text(this.getConfidenceLabel())
+            .fontFamily(Typography.FAMILY)
+            .fontSize(10)
+            .fontColor(this.getConfidenceColor())
+          Text(DateUtils.formatTime(this.item.timestamp))
+            .fontFamily(Typography.FAMILY)
+            .fontSize(11)
+            .fontColor($r('app.color.color_text_tertiary'))
+        }
+        .width('100%')
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+
+      // R21-STEP3：完成按钮统一为 44×44 圆形热区（与待办页口径一致）
+      Stack({ alignContent: Alignment.Center }) {
+        if (this.item.isCompleted) {
+          Circle().width(26).height(26).fill($r('app.color.color_todo_accent'))
+          SymbolGlyph($r('sys.symbol.checkmark'))
+            .fontSize(15)
+            .fontColor([Color.White])
+        } else {
+          Circle()
+            .width(26)
+            .height(26)
+            .fill(Color.Transparent)
+            .stroke($r('app.color.color_stroke'))
+            .strokeWidth(1.5)
+        }
+      }
+      .width(44)
+      .height(44)
+      .borderRadius(22)
+      .onClick(() => {
+        this.onComplete(this.item.id);
+      })
+
+      // 分享按钮
+      Text('↗')
+        .fontFamily(Typography.FAMILY)
+        .fontSize(16)
+        .fontColor($r('app.color.color_text_tertiary'))
+        .onClick(() => {
+          this.onShare(this.item);
+        })
+    }
+    .width('100%')
+    .padding(20)
+    .backgroundColor($r('app.color.color_bg_card'))
+    .borderRadius(Radius.CARD)
+    .shadow(ShadowToken.flat.near)
+    .scale({ x: this.pressed ? 0.96 : 1.0, y: this.pressed ? 0.96 : 1.0 })
+    .animation({ duration: 150, curve: Curve.EaseOut })
+    .gesture(
+      TapGesture()
+        .onAction(() => {})
+    )
+    .onTouch((event: TouchEvent) => {
+      if (event.type === TouchType.Down) {
+        this.pressed = true;
+      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        this.pressed = false;
+      }
+    })
+    .onClick(() => {
+      this.onSelect(this.item);
+    })
+  }
+}

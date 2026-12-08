@@ -1,0 +1,26 @@
+{
+  "forms": [
+    {
+      "name": "IntelligenceCard",
+      "description": "群聊情报桌面卡片",
+      "src": "./ets/widget/pages/WidgetCard.ets",
+      "uiSyntax": "arkts",
+      "isDynamic": true,
+      "window": {
+        "designWidth": 720,
+        "autoDesignWidth": true
+      },
+      "isDefault": true,
+      "colorMode": "auto",
+      "supportDimensions": [
+        "2*2",
+        "2*4"
+      ],
+      "defaultDimension": "2*2",
+      "updateEnabled": true,
+      "scheduledUpdateTime": "08:00",
+      "updateDuration": 2,
+      "formConfigAbility": "ability://EntryAbility"
+    }
+  ]
+}

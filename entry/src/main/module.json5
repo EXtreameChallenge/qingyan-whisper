@@ -1,0 +1,131 @@
+{
+  "module": {
+    "name": "entry",
+    "type": "entry",
+    // R20：合并原先重复声明的两个 metadata 键（JSON5 重复键后者覆盖前者，
+    // 会导致沉浸光感开关被 client_id 覆盖而静默失效），统一为一个数组。
+    "metadata": [
+      {
+        // R17C：应用级开启鸿蒙 7 沉浸光感。仅在 entry 类型 module 生效，targetSdkVersion>=26。
+        // 生效范围见官方约束：仅 Navigation/NavDestination 标题栏与 barPosition=End 的底部悬浮 TabBar。
+        "name": "ohos.arkui.UIMaterial.state",
+        "value": "enable"
+      },
+      {
+        // R20 缺口一：华为账号登录所需 client_id（AGC 应用 App ID）。
+        // 当前为任务书指定的测试占位值；真实登录需替换为 AGC 创建应用后下发的 client_id，
+        // 并在 AGC 配置签名证书 SHA256 指纹，否则授权会返回错误码。
+        "name": "client_id",
+        "value": "123456789"
+      }
+    ],
+    "description": "$string:module_desc",
+    "mainElement": "EntryAbility",
+    "deviceTypes": [
+      "phone",
+      "tablet"
+    ],
+    "deliveryWithInstall": true,
+    "installationFree": false,
+    "pages": "$profile:main_pages",
+    "abilities": [
+      {
+        "name": "EntryAbility",
+        "srcEntry": "./ets/entryability/EntryAbility.ets",
+        "description": "$string:EntryAbility_desc",
+        "icon": "$media:app_icon",
+        "label": "$string:EntryAbility_label",
+        "startWindowIcon": "$media:app_icon",
+        "startWindowBackground": "$color:start_window_background",
+        "exported": true,
+        // TASK-COMP-TECH-ENHANCE-001：跨端迁移（应用接续）
+        "continuable": true,
+        // 仅与本应用同 continueType 的对端设备可承接迁移
+        "continueType": [
+          "intelligence"
+        ],
+        "skills": [
+          {
+            "entities": [
+              "entity.system.home"
+            ],
+            "actions": [
+              "action.system.home"
+            ]
+          },
+          {
+            "actions": [
+              "ohos.want.action.sendData"
+            ],
+            "uris": [
+              {
+                "scheme": "file",
+                "utd": "general.text",
+                "maxFileSupported": 1
+              },
+              {
+                "scheme": "file",
+                "utd": "general.plain-text",
+                "maxFileSupported": 1
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "extensionAbilities": [
+      {
+        "name": "FormAbility",
+        "srcEntry": "./ets/formability/FormAbility.ets",
+        "description": "$string:EntryAbility_desc",
+        "icon": "$media:app_icon",
+        "label": "$string:EntryAbility_label",
+        "type": "form",
+        "exported": true,
+        "metadata": [
+          {
+            "name": "ohos.extension.form",
+            "resource": "$profile:form_config"
+          }
+        ]
+      }
+    ],
+    "requestPermissions": [
+      // [STORE-RELEASE v1.11.3] 上架版为纯单机应用：移除 INTERNET 权限，运行期不发起任何联网请求。
+      {
+        "name": "ohos.permission.ACCELEROMETER",
+        "reason": "$string:permission_vibrate_reason",
+        "usedScene": {
+          "abilities": ["EntryAbility"],
+          "when": "inuse"
+        }
+      },
+      {
+        "name": "ohos.permission.VIBRATE",
+        "reason": "$string:permission_vibrate_reason",
+        "usedScene": {
+          "abilities": ["EntryAbility"],
+          "when": "inuse"
+        }
+      },
+      {
+        "name": "ohos.permission.KEEP_BACKGROUND_RUNNING",
+        "reason": "$string:permission_background_reason",
+        "usedScene": {
+          "abilities": ["EntryAbility"],
+          "when": "always"
+        }
+      },
+      {
+        // R20 缺口二：应用锁调用 UserAuthenticationKit 发起指纹/面容验证。
+        // 该权限为 normal 级 + system_grant，三方应用可直接声明，安装即生效，无用户弹窗。
+        "name": "ohos.permission.ACCESS_BIOMETRIC",
+        "reason": "$string:permission_biometric_reason",
+        "usedScene": {
+          "abilities": ["EntryAbility"],
+          "when": "inuse"
+        }
+      }
+    ]
+  }
+}

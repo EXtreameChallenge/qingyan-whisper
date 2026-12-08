@@ -1,0 +1,39 @@
+# 构建产物
+build/
+entry/build/
+.hvigor/
+*.hap
+*.hsp
+*.har
+*.app
+
+# 依赖
+oh_modules/
+node_modules/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# 本机配置与签名（含凭据，切勿入库）
+local.properties
+build-profile.json5
+sign/
+signing/
+*.p12
+*.cer
+*.p7b
+*.csr
+*.jks
+*.keystore
+
+# 日志与临时文件
+*.log
+*.tmp
+.temp/
+
+# 系统垃圾
+.DS_Store
+Thumbs.db
+desktop.ini

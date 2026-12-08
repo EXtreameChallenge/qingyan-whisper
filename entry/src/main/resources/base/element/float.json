@@ -1,0 +1,92 @@
+{
+  "float": [
+    {
+      "name": "font_display",
+      "value": "28.0"
+    },
+    {
+      "name": "font_title",
+      "value": "16.0"
+    },
+    {
+      "name": "font_body",
+      "value": "14.0"
+    },
+    {
+      "name": "font_caption",
+      "value": "12.0"
+    },
+    {
+      "name": "font_micro",
+      "value": "11.0"
+    },
+    {
+      "name": "font_micro_small",
+      "value": "10.0"
+    },
+    {
+      "name": "space_page_h",
+      "value": "20.0"
+    },
+    {
+      "name": "space_card_padding",
+      "value": "20.0"
+    },
+    {
+      "name": "space_card_gap",
+      "value": "12.0"
+    },
+    {
+      "name": "space_section",
+      "value": "24.0"
+    },
+    {
+      "name": "space_inner_m",
+      "value": "12.0"
+    },
+    {
+      "name": "space_inner_s",
+      "value": "8.0"
+    },
+    {
+      "name": "space_inner_xs",
+      "value": "4.0"
+    },
+    {
+      "name": "radius_card",
+      "value": "28.0"
+    },
+    {
+      "name": "radius_button_lg",
+      "value": "24.0"
+    },
+    {
+      "name": "radius_button_md",
+      "value": "16.0"
+    },
+    {
+      "name": "radius_input",
+      "value": "12.0"
+    },
+    {
+      "name": "radius_chip",
+      "value": "20.0"
+    },
+    {
+      "name": "radius_tag",
+      "value": "6.0"
+    },
+    {
+      "name": "radius_avatar",
+      "value": "10.0"
+    },
+    {
+      "name": "shadow_radius_card",
+      "value": "8.0"
+    },
+    {
+      "name": "shadow_offset_y_card",
+      "value": "2.0"
+    }
+  ]
+}
